@@ -59,7 +59,7 @@ describe("mocks: WhatsApp / SMS providers", () => {
     await wait(() => sink.got.length === 1);
     expect(sink.got[0]).toMatchObject({
       token: TOKEN,
-      body: { channel: "WHATSAPP", messageId: res.body.messageId, status: "DELIVERED" },
+      body: { channel: "WHATSAPP", messageId: res.body.messageId, idempotencyKey: "k-1", status: "DELIVERED" },
     });
   });
 

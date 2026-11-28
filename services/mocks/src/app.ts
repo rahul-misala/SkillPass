@@ -50,7 +50,8 @@ interface SentMessage {
 
 interface HeldReceipt {
   callbackUrl: string;
-  body: { channel: "WHATSAPP" | "SMS"; messageId: string; status: "DELIVERED"; deliveredAt?: string };
+  /** idempotencyKey is echoed as the client reference, like real providers do. */
+  body: { channel: "WHATSAPP" | "SMS"; messageId: string; idempotencyKey: string; status: "DELIVERED"; deliveredAt?: string };
   timer: NodeJS.Timeout;
 }
 
@@ -130,10 +131,10 @@ export function buildApp(deps: MockDeps): Express {
     }).catch((err: unknown) => log.warn({ err, messageId: r.body.messageId }, "receipt callback failed"));
   }
 
-  function scheduleReceipt(channel: Channel, messageId: string, callbackUrl: string) {
+  function scheduleReceipt(channel: Channel, messageId: string, idempotencyKey: string, callbackUrl: string) {
     const entry = {
       callbackUrl,
-      body: { channel: channel === "whatsapp" ? "WHATSAPP" : "SMS", messageId, status: "DELIVERED" },
+      body: { channel: channel === "whatsapp" ? "WHATSAPP" : "SMS", messageId, idempotencyKey, status: "DELIVERED" },
     } as Omit<HeldReceipt, "timer">;
     const delay = faults[channel].lateReceiptMs;
     const h: HeldReceipt = {
@@ -212,7 +213,7 @@ export function buildApp(deps: MockDeps): Express {
       acceptedAt: new Date().toISOString(),
     };
     sent[channel].set(key.data, msg);
-    scheduleReceipt(channel, msg.messageId, body.callbackUrl);
+    scheduleReceipt(channel, msg.messageId, key.data, body.callbackUrl);
     if (faults[channel].timeout) return hang(res, { messageId: msg.messageId });
     res.status(202).json({ messageId: msg.messageId });
   });
