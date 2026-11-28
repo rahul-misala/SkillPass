@@ -200,6 +200,62 @@ describe.skipIf(!enabled)("certificate.issued -> WhatsApp/SMS delivery", () => {
     expect((await events(cert)).map((e) => e.event_type)).toEqual(["notification.delivered"]);
   });
 
+  describe("A-12 late WhatsApp receipt after the SMS fallback", () => {
+    async function whatsappAcceptedButNoReceipt() {
+      await request(mocks.url).put("/admin/faults/whatsapp").send({ lateReceiptMs: 3_600_000 });
+      const env = issued();
+      const before = settled;
+      await publish(env);
+      await waitFor(() => settled > before);
+      await drive(16 * MIN); // accepted at t0, no receipt by +15m -> channel_failed -> SMS
+      return env;
+    }
+
+    it("SMS already accepted -> both deliveries stand, both recorded, receipt marked late", async () => {
+      const env = await whatsappAcceptedButNoReceipt();
+      const cert = env.payload.certificateId;
+      await waitFor(async () => (await events(cert)).some((e) => e.event_type === "notification.delivered"));
+      await request(mocks.url).post("/admin/receipts/flush"); // the late WhatsApp receipt
+      await waitFor(async () => (await events(cert)).filter((e) => e.event_type === "notification.delivered").length === 2);
+
+      const ev = await events(cert);
+      expect(ev.map((e) => [e.event_type, e.envelope.payload.channel])).toEqual([
+        ["notification.channel_failed", "WHATSAPP"],
+        ["notification.delivered", "SMS"],
+        ["notification.delivered", "WHATSAPP"],
+      ]);
+      expect(await rows(db, `SELECT channel, status FROM deliveries WHERE certificate_id = $1 ORDER BY channel`, [cert])).toEqual([
+        { channel: "SMS", status: "DELIVERED" },
+        { channel: "WHATSAPP", status: "DELIVERED" },
+      ]);
+      const late = await rows(db, `SELECT r.channel, r.late FROM receipts r JOIN deliveries d ON d.id = r.delivery_id WHERE d.certificate_id = $1 ORDER BY r.channel`, [cert]);
+      expect(late).toEqual([
+        { channel: "SMS", late: false },
+        { channel: "WHATSAPP", late: true },
+      ]);
+      const msgs = await providerMessages();
+      expect(msgs.whatsapp).toHaveLength(1);
+      expect(msgs.sms).toHaveLength(1);
+    });
+
+    it("SMS not accepted yet -> SMS cancelled, never sent", async () => {
+      await request(mocks.url).put("/admin/faults/sms").send({ offline: true });
+      const env = await whatsappAcceptedButNoReceipt();
+      const cert = env.payload.certificateId;
+      await request(mocks.url).post("/admin/receipts/flush");
+      await waitFor(async () => (await events(cert)).some((e) => e.event_type === "notification.delivered"));
+      await request(mocks.url).put("/admin/faults/sms").send({});
+      await drive(2 * 60 * MIN, 5 * MIN);
+
+      expect(await rows(db, `SELECT channel, status FROM deliveries WHERE certificate_id = $1 ORDER BY channel`, [cert])).toEqual([
+        { channel: "SMS", status: "CANCELLED" },
+        { channel: "WHATSAPP", status: "DELIVERED" },
+      ]);
+      expect((await providerMessages()).sms).toHaveLength(0);
+      expect((await events(cert)).map((e) => e.event_type)).toEqual(["notification.channel_failed", "notification.delivered"]);
+    });
+  });
+
   it("provider timeout: retry with the same idempotency key is not a second message", async () => {
     await request(mocks.url).put("/admin/faults/whatsapp").send({ timeout: true, lateReceiptMs: 3_600_000 });
     const env = issued();
