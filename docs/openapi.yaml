@@ -898,7 +898,7 @@ paths:
     get:
       tags: [verification]
       summary: "[verification] Public verification page (HTML, no JS). The QR code points here (A-21)."
-      x-status: in-progress
+      x-status: built
       parameters: [{ $ref: '#/components/parameters/CertificateNumber' }]
       responses:
         '200': { description: HTML page for any status, including NOT_FOUND; Cache-Control no-store, content: { text/html: {} } }
@@ -908,7 +908,7 @@ paths:
     get:
       tags: [verification]
       summary: "[verification] Public verification (JSON). Minimal fields only; per-IP limit."
-      x-status: in-progress
+      x-status: built
       parameters: [{ $ref: '#/components/parameters/CertificateNumber' }]
       responses:
         '200': { description: Result (Cache-Control no-store), content: { application/json: { schema: { $ref: '#/components/schemas/VerifyResult' } } } }
@@ -922,7 +922,7 @@ paths:
         Per key (A-15): token buckets on requests/min and lookups/min (charged per number), plus a cap on concurrent requests.
         Served from a separate database pool so partner bursts cannot starve public lookups (moment 10). Each found number is
         recorded as checked by this partner, which is what entitles it to webhooks (A-16).
-      x-status: in-progress
+      x-status: built
       security: [{ partnerKey: [] }]
       requestBody:
         required: true
@@ -943,3 +943,29 @@ paths:
       security: [{ partnerKey: [] }]
       parameters: [{ name: since, in: query, required: true, schema: { type: string, format: date-time } }]
       responses: { '200': { description: Changes in time order } }
+
+  /admin/rebuild:
+    post:
+      tags: [verification]
+      summary: "[verification] Rebuild the projection from certificate's /internal/events feed (STATE_OFFICE, moment 11)"
+      description: |
+        Truncates the projection and replays the feed in seq order through the same version-gated apply as the live
+        consumer. Sends no webhooks. Runs in the background; one run at a time. Admin operation, never on a request path.
+      x-status: built
+      security: [{ bearerAuth: [] }]
+      responses:
+        '202': { description: Started, content: { application/json: { schema: { type: object, properties: { runId: { type: string, format: uuid } } } } } }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '409': { description: A rebuild is already running }
+
+  /admin/rebuild/{runId}:
+    get:
+      tags: [verification]
+      summary: "[verification] Rebuild run status (STATE_OFFICE)"
+      x-status: built
+      security: [{ bearerAuth: [] }]
+      parameters: [{ name: runId, in: path, required: true, schema: { type: string, format: uuid } }]
+      responses:
+        '200': { description: "Run: state RUNNING | SUCCEEDED | FAILED, lastSeq, applied, error" }
+        '404': { $ref: '#/components/responses/Problem' }
