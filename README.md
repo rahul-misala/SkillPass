@@ -14,7 +14,8 @@ SkillPass decides who qualifies for a certificate, gets the certificate to the c
 | `@skillpass/shared`: JWT, Zod `validate`, outbox, relay, inbox consumer, topology, correlation logging, event catalogue | **Done** | Unit tests plus integration tests against real Postgres and RabbitMQ |
 | Append-only outbox (delete/truncate trigger) | **Done** | Migration `0001_outbox_append_only.sql` in every service |
 | Demo seed data (districts, centres, course, users, partner key, webhook endpoint) | **Done** | Idempotent seeds run at startup |
-| workflow: login, rules, batches, eligibility, approvals, override | **In progress** | Step 1 of the [build order](#4-build-order-and-why) |
+| workflow: login, versioned rules, batches, CSV upload, eligibility, submit/resubmit, district → quality → state decisions, override, `batch.approved` | **Done** | 34 tests on a fresh Postgres per file: moments 1–3, NN-01/04/08/09/12. Rule v1 and a third Pune officer seeded. |
+| workflow: delegation, SLA scheduler, corrections, stuck-work view, consuming `certificate.*` events | Not started | Next step (moment 9). Until it lands, workflow parks the `certificate.*` / `notification.*` events it is bound to. |
 | notification: WhatsApp → SMS fallback, receipts, signed partner webhooks | **Done** | Consumes `certificate.issued` and `partner.webhook.requested`; DB-scheduled retries (SKIP LOCKED + lease); late-receipt handling (A-12); HMAC webhooks with jittered backoff and 72h dead-letter. Integration tests against real Postgres, RabbitMQ and the mocks. State-office list/retry endpoints not built yet |
 | certificate, verification features | Not started | Health endpoints only |
 | mocks: WhatsApp, SMS, partner portal stand-ins | **Done** | Idempotency keys (same key → same result); faults: `offline`, `failureRate`, `latencyMs`, `timeout`, `lateReceiptMs`; receipt callbacks; partner receiver verifies HMAC and dedupes by event id |
@@ -440,7 +441,7 @@ Each step ends with its tests green and is committed on its own. The order follo
 | Step | What | Why in this position | State |
 |---|---|---|---|
 | 0 | Monorepo, Compose, one database per service, `@skillpass/shared` (outbox, relay, inbox consumer, topology, JWT, validation, correlation logging, event catalogue) | Every service relies on the same reliability machinery. Building it once, with integration tests against real Postgres and RabbitMQ, means no service builds its own half-correct version. | **Done** |
-| 1 | **workflow:** login, versioned rules, batches and CSV upload, eligibility, submit and resubmit (revisions), district → quality → state decisions, override, `batch.approved` | Every certificate starts from `batch.approved`. This step holds the most non-negotiables (NN-01, 04, 08, 09, 12) and three of the moments (1, 2, 3), so it carries the most risk and goes first. | **In progress** |
+| 1 | **workflow:** login, versioned rules, batches and CSV upload, eligibility, submit and resubmit (revisions), district → quality → state decisions, override, `batch.approved` | Every certificate starts from `batch.approved`. This step holds the most non-negotiables (NN-01, 04, 08, 09, 12) and three of the moments (1, 2, 3), so it carries the most risk and goes first. | **Done** |
 | 2 | **certificate:** issuance per `(batchId, candidateId)`, random numbers, render queue, PDF + QR, `certificate.issued`, `batch.issuance_completed` | Consumes step 1's real events. NN-02, NN-03 and moment 5 live here. | Planned |
 | 3 | **verification:** projection, public page, partner bulk API, Redis cache, rate limits | This is the read path that must always work (NN-05, NN-10). It is built before notification so issued certificates can be checked as soon as they exist. | Planned |
 | 4 | **notification + mocks:** WhatsApp → SMS fallback, receipts, signed partner webhooks, fault injection | Unreliable outbound I/O. It needs real `certificate.*` and `partner.webhook.requested` events, and mocks that fail on demand. | Planned |
@@ -538,6 +539,10 @@ docker compose up -d postgres rabbitmq
 TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres \
 TEST_AMQP_URL=amqp://skillpass:skillpass@localhost:5672 \
 npm run test:integration
+
+# workflow service tests: each test file creates and drops its own workflow_test_* database
+TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres \
+npm test -w @skillpass/workflow
 ```
 
 PowerShell: set the variables first with `$env:TEST_DATABASE_URL="postgres://postgres:postgres@localhost:5432/postgres"` and `$env:TEST_AMQP_URL="amqp://skillpass:skillpass@localhost:5672"`.
@@ -732,7 +737,7 @@ paths:
   /auth/login:
     post:
       summary: "[workflow] Exchange email and password for a JWT"
-      x-status: planned
+      x-status: built
       requestBody:
         required: true
         content:
@@ -746,12 +751,12 @@ paths:
     parameters: [{ name: courseId, in: path, required: true, schema: { type: string, format: uuid } }]
     get:
       summary: "[workflow] List every rule version of a course"
-      x-status: planned
+      x-status: built
       security: [{ bearerAuth: [] }]
       responses: { '200': { description: Versions, newest first, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/RuleVersion' } } } } } }
     post:
       summary: "[workflow] Publish a new rule version (STATE_OFFICE). Old versions are never changed."
-      x-status: planned
+      x-status: built
       security: [{ bearerAuth: [] }]
       requestBody:
         required: true
@@ -766,7 +771,7 @@ paths:
   /courses/{courseId}/rules/{version}:
     get:
       summary: "[workflow] One rule version"
-      x-status: planned
+      x-status: built
       security: [{ bearerAuth: [] }]
       parameters:
         - { name: courseId, in: path, required: true, schema: { type: string } }
@@ -776,12 +781,12 @@ paths:
   /batches:
     get:
       summary: "[workflow] Batches visible to the caller (own centre, own district, or state-wide)"
-      x-status: planned
+      x-status: built
       security: [{ bearerAuth: [] }]
       responses: { '200': { description: Batches, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/Batch' } } } } } }
     post:
       summary: "[workflow] Create a DRAFT batch for one course (CENTRE). Centre and district come from the token."
-      x-status: planned
+      x-status: built
       security: [{ bearerAuth: [] }]
       requestBody:
         required: true
@@ -791,7 +796,7 @@ paths:
   /batches/{batchId}:
     get:
       summary: "[workflow] Batch with current stage, who holds it, revisions and decision history"
-      x-status: planned
+      x-status: built
       security: [{ bearerAuth: [] }]
       parameters: [{ name: batchId, in: path, required: true, schema: { type: string, format: uuid } }]
       responses: { '200': { description: Batch detail }, '403': { $ref: '#/components/responses/Problem' } }
@@ -802,7 +807,7 @@ paths:
       description: |
         Columns: candidate_id, name, dob (YYYY-MM-DD), phone, attendance_pct, theory_marks, practical_marks (optional).
         At most 500 rows. Allowed only in DRAFT or RETURNED, by the batch's own centre.
-      x-status: planned
+      x-status: built
       security: [{ bearerAuth: [] }]
       parameters: [{ name: batchId, in: path, required: true, schema: { type: string, format: uuid } }]
       requestBody: { required: true, content: { text/csv: { schema: { type: string } } } }
@@ -815,21 +820,21 @@ paths:
   /batches/{batchId}/candidates/{candidateId}:
     patch:
       summary: "[workflow] Fix one candidate row in a DRAFT or RETURNED batch"
-      x-status: planned
+      x-status: built
       security: [{ bearerAuth: [] }]
       responses: { '200': { description: Updated }, '400': { $ref: '#/components/responses/Problem' }, '409': { description: Not editable } }
 
   /batches/{batchId}/eligibility:
     get:
       summary: "[workflow] Eligibility per candidate with reasons. Draft: against the current rule. Submitted: against the pinned version."
-      x-status: planned
+      x-status: built
       security: [{ bearerAuth: [] }]
       responses: { '200': { description: Results, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/Eligibility' } } } } } }
 
   /batches/{batchId}/submit:
     post:
       summary: "[workflow] Submit or resubmit (CENTRE). Creates a new revision, pins the current rule version, moves to DISTRICT_REVIEW."
-      x-status: planned
+      x-status: built
       security: [{ bearerAuth: [] }]
       responses: { '200': { description: Submitted }, '403': { $ref: '#/components/responses/Problem' }, '409': { description: Not in DRAFT or RETURNED, or no candidates } }
 
@@ -840,7 +845,7 @@ paths:
         DISTRICT_REVIEW: DISTRICT_OFFICER of the batch's district; approve and reject need two distinct officers, one return ends the revision.
         QUALITY_REVIEW: QUALITY. STATE_REVIEW: STATE_OFFICE (approve is final and emits batch.approved).
         One decision per person per revision. Returns 403 for the wrong role, district or stage, or a second decision by the same person.
-      x-status: planned
+      x-status: built
       security: [{ bearerAuth: [] }]
       requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/Decision' } } } }
       responses:
@@ -852,7 +857,7 @@ paths:
   /batches/{batchId}/overrides:
     post:
       summary: "[workflow] Override eligibility for one ineligible candidate (STATE_OFFICE, STATE_REVIEW only)"
-      x-status: planned
+      x-status: built
       security: [{ bearerAuth: [] }]
       requestBody:
         required: true
@@ -866,7 +871,7 @@ paths:
   /queue:
     get:
       summary: "[workflow] Batches waiting for the caller, ordered by deadline"
-      x-status: planned
+      x-status: built
       security: [{ bearerAuth: [] }]
       responses: { '200': { description: Queue } }
 
@@ -956,7 +961,7 @@ X-SkillPass-Signature: v1=5d41402abc4b2a76b9719d911017c592...
 |---|---|
 | `X-SkillPass-Event-Id` | Unique ID of this notification. The same ID is sent on every retry; use it to dedupe. |
 | `X-SkillPass-Timestamp` | Unix time in seconds when this attempt was signed. |
-| `X-SkillPass-Signature` | `v1=` followed by the lowercase hex HMAC-SHA256. During secret rotation there are two comma-separated values (`v1=…,v1=…`), one per active secret; accept the request if either matches. |
+| `X-SkillPass-Signature` | `v1=` followed by the lowercase hex HMAC-SHA256. **Planned, not built:** during secret rotation there will be two comma-separated values (`v1=…,v1=…`), one per active secret; accept the request if either matches. Verifiers written with the code below already handle this. |
 
 `type` is `certificate.revoked` (status `CANCELLED`) or `certificate.replaced` (status `REPLACED`, with `data.replacedByNumber`).
 
@@ -993,7 +998,7 @@ export function verifySkillPassWebhook(rawBody, headers, secret, toleranceSec = 
 - Retries use exponential backoff with jitter for up to **72 hours** (A-17). After that the webhook is dead-lettered and shown to the state office.
 - Order is not guaranteed across certificates. For one certificate, trust the latest `occurredAt` or re-check with `/partner/v1/verify`.
 - If you were offline for longer than the retry window, catch up with `GET /partner/v1/changes?since=<timestamp>`.
-- Secrets are issued, rotated and revoked by the state office (FR-26). After a rotation both secrets sign requests until the old one is retired.
+- Secrets are issued, rotated and revoked by the state office (FR-26). **Planned, not built:** after a rotation both secrets sign requests until the old one is retired.
 
 ## 9. Test plan
 
@@ -1018,15 +1023,15 @@ Concurrency tests fire requests with `Promise.all` against a real database. A mo
 | Event catalogue complete; bad envelopes and payloads rejected | `shared/test/events.test.ts` | Unit | **Exists** |
 | Correlation ID on every log line; `validate()` → 400 | `shared/test/http.test.ts` | Unit | **Exists** |
 | NN-06: duplicate delivery applied once; two relays never double-claim; crash before commit → redelivered and handled once | `shared/test/integration/messaging.test.ts` | Messaging | **Exists** |
-| Moment 1 / FR-05: CSV with bad rows → 422 with every row and column error; zero rows saved; existing draft rows unchanged | workflow `upload` | Service | Planned (step 1) |
-| Moment 2 / FR-02, FR-03, A-01: rule change creates a new version; old version unchanged; a decided batch keeps its version; a new batch uses the new one; every decision stores `ruleVersion` | workflow `rules` | Service | Planned (step 1) |
-| Moment 3 / NN-09: two officers approve concurrently → stage moves once, exactly one outbox row, version +1; same officer twice concurrently → one 201, one 403 | workflow `decisions.concurrency` | Service | Planned (step 1) |
-| NN-01, A-07: same officer twice, other district, centre user, wrong stage, one person at two stages → 403; actor taken from the token, not the body | workflow `decisions.authz` | Service | Planned (step 1) |
-| NN-04 / FR-15: ineligible candidate certified only with a state override and reason; missing reason → 400; non-state → 403 | workflow `overrides` | Service | Planned (step 1) |
-| NN-08: UPDATE or DELETE on decisions, rule versions, revisions, overrides, outbox → error | workflow `append-only` | Service | Planned (step 1) |
-| NN-12: no rule constants in code; eligibility reads only the rule row | workflow `rules` + review | Service | Planned (step 1) |
-| FR-08: returned batch fixed and resubmitted → revision 2, both kept | workflow `submit` | Service | Planned (step 1) |
-| FR-12: return or reject without reason → 400 (and DB CHECK) | workflow `decisions` | Service | Planned (step 1) |
+| Moment 1 / FR-05: CSV with bad rows → 422 with every row and column error; zero rows saved; existing draft rows unchanged | `workflow/test/upload.test.ts` | Service | **Exists** |
+| Moment 2 / FR-02, FR-03, A-01: rule change creates a new version; old version unchanged; a decided batch keeps its version; a new batch uses the new one; every decision stores `ruleVersion` | `workflow/test/rule-versions.test.ts`, `auth-rules.test.ts` | Service | **Exists** |
+| Moment 3 / NN-09: two officers approve concurrently → stage moves once, exactly one outbox row, version +1; same officer twice concurrently → one 201, one 403 | `workflow/test/decisions.test.ts` (15 pairs at once; fails if the row lock is removed) | Service | **Exists** |
+| NN-01, A-07: same officer twice, other district, centre user, wrong stage, one person at two stages → 403; actor taken from the token, not the body | `workflow/test/decisions.test.ts` | Service | **Exists** |
+| NN-04 / FR-15: ineligible candidate certified only with a state override and reason; missing reason → 400; non-state → 403 | `workflow/test/final-approval.test.ts` | Service | **Exists** |
+| NN-08: UPDATE or DELETE on decisions, rule versions, revisions, overrides, outbox → error | `workflow/test/append-only.test.ts` | Service | **Exists** |
+| NN-12: no rule constants in code; eligibility reads only the rule row | `workflow/test/eligibility.test.ts`, `auth-rules.test.ts` (rules only from `course_rules` rows) | Service | **Exists** |
+| FR-08: returned batch fixed and resubmitted → revision 2, both kept | `workflow/test/decisions.test.ts`, `rule-versions.test.ts` | Service | **Exists** |
+| FR-12: return or reject without reason → 400 (and DB CHECK) | `workflow/test/decisions.test.ts`, `final-approval.test.ts` | Service | **Exists** |
 | NN-02, NN-03: two valid certificates for one candidate and course impossible; duplicate numbers impossible | certificate `constraints` | Service | Planned (step 2) |
 | Moment 5: render worker killed mid-batch → every certificate issued once, `batch.issuance_completed` once | certificate `render.crash` | Messaging | Planned (step 2) |
 | NN-05, Moment 7: cancelled certificate shows CANCELLED on page, API and cache within seconds | verification `projection` | Service + E2E | Planned (step 3) |
@@ -1041,10 +1046,13 @@ Concurrency tests fire requests with `Promise.all` against a real database. A mo
 
 ### Running
 
-See [Run the tests](#run-the-tests). `npm test` runs unit tests and needs nothing else. `npm run test:integration` needs Postgres and RabbitMQ from compose.
+See [Run the tests](#run-the-tests). `npm test` runs unit tests and needs nothing else; workflow's service tests are skipped unless `TEST_DATABASE_URL` is set. `npm run test:integration` needs Postgres and RabbitMQ from compose.
 
 ## 10. AI usage
 
+**A bug the tests caught**
+
+The first concurrency test for Moment 3 passed even with the row lock removed, because a single pair of requests never actually overlapped. I removed the lock to check, the test still passed, so it now fires 15 concurrent pairs; it fails without the lock and passes with it.
 
 
 ## 11. Known limitations

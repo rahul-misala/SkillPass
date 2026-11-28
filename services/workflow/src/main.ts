@@ -40,6 +40,7 @@ const app = buildApp({
     db: () => dbh.ping(),
     broker: () => broker.isConnected(),
   },
+  features: { db: dbh.db, jwtSecret: env.JWT_SECRET, jwtTtl: env.JWT_TTL },
 });
 const server = app.listen(env.PORT, () => log.info({ port: env.PORT }, `${SERVICE} listening`));
 

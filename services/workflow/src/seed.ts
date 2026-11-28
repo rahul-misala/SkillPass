@@ -2,7 +2,8 @@ import bcrypt from "bcryptjs";
 import type { Logger } from "pino";
 import type { Db, Role } from "@skillpass/shared";
 import type { Env } from "./config.js";
-import { centres, courses, districts, users } from "./db/schema.js";
+import { eq } from "drizzle-orm";
+import { centres, courseRules, courses, districts, users } from "./db/schema.js";
 
 const D1 = "00000000-0000-4000-8000-00000000d001";
 const D2 = "00000000-0000-4000-8000-00000000d002";
@@ -47,12 +48,28 @@ export async function seed(db: Db, env: Env, log: Logger): Promise<void> {
         u("centre.nashik@skillpass.demo", "Nashik Centre Staff", "CENTRE", { centreId: C2 }),
         u("officer1.pune@skillpass.demo", "Pune Officer One", "DISTRICT_OFFICER", { districtId: D1 }),
         u("officer2.pune@skillpass.demo", "Pune Officer Two", "DISTRICT_OFFICER", { districtId: D1 }),
+        // Third Pune officer breaks a split district vote (A-03 needs two matching decisions).
+        u("officer3.pune@skillpass.demo", "Pune Officer Three", "DISTRICT_OFFICER", { districtId: D1 }),
         u("officer1.nashik@skillpass.demo", "Nashik Officer One", "DISTRICT_OFFICER", { districtId: D2 }),
         u("quality@skillpass.demo", "Quality Reviewer", "QUALITY"),
         u("state@skillpass.demo", "State Office Admin", "STATE_OFFICE"),
       ])
       .onConflictDoNothing()
       .returning({ email: users.email });
+
+    // Version 1 of the demo course's rule. Rules are data (NN-12); later versions come from the API.
+    const [course] = await tx.select({ id: courses.id }).from(courses).where(eq(courses.code, "ELEC-101"));
+    const [state] = await tx.select({ id: users.id }).from(users).where(eq(users.email, "state@skillpass.demo"));
+    await tx
+      .insert(courseRules)
+      .values({
+        courseId: course!.id,
+        version: 1,
+        definition: { minAttendancePct: 75, minTheoryMarks: 40, practical: { minMarks: 50 } },
+        authorId: state!.id,
+        reason: "Initial rule from the course syllabus",
+      })
+      .onConflictDoNothing();
     log.info({ newUsers: inserted.length }, "workflow demo data seeded");
   });
 }
