@@ -15,6 +15,20 @@
       "when": 1795844752658,
       "tag": "0001_outbox_append_only",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1795846269663,
+      "tag": "0002_deliveries_webhooks",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1795846275294,
+      "tag": "0003_attempts_append_only",
+      "breakpoints": true
     }
   ]
 }
