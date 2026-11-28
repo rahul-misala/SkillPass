@@ -34,8 +34,24 @@ async function waitFor<T>(what: string, f: () => Promise<T | undefined | false>,
   }
 }
 
+/**
+ * Docker Desktop's port proxy can reset pooled keep-alive sockets while `compose stop` reshapes the
+ * network, so retry on a network error (never on an HTTP status). Callers check the outcome in the
+ * database, so a retried request that had in fact landed is still caught.
+ */
+async function fetchRetry(url: string, init?: RequestInit, tries = 4): Promise<Response> {
+  for (let i = 1; ; i++) {
+    try {
+      return await fetch(url, init);
+    } catch (err) {
+      if (i >= tries) throw new Error(`${init?.method ?? "GET"} ${url}: ${(err as Error).message} after ${tries} tries`);
+      await new Promise((r) => setTimeout(r, 500 * i));
+    }
+  }
+}
+
 async function call(method: string, path: string, token?: string, body?: unknown, contentType = "application/json") {
-  const res = await fetch(`${WORKFLOW}${path}`, {
+  const res = await fetchRetry(`${WORKFLOW}${path}`, {
     method,
     headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), ...(body !== undefined ? { "content-type": contentType } : {}) },
     ...(body !== undefined ? { body: typeof body === "string" ? body : JSON.stringify(body) } : {}),
@@ -88,7 +104,7 @@ describe.skipIf(!E2E)("moment 6 / NN-06: approval while RabbitMQ is down is publ
     let approvals = 0;
     for (const n of [1, 2, 3]) {
       const t = await login(`officer${n}.pune@skillpass.demo`);
-      const queue = (await fetch(`${WORKFLOW}/queue`, { headers: { authorization: `Bearer ${t}` } }).then((r) => r.json())) as Array<{ batchId: string }>;
+      const queue = (await fetchRetry(`${WORKFLOW}/queue`, { headers: { authorization: `Bearer ${t}` } }).then((r) => r.json())) as Array<{ batchId: string }>;
       if (!queue.some((q) => q.batchId === batchId)) continue;
       expect((await call("POST", `/batches/${batchId}/decisions`, t, { decision: "APPROVE" })).status).toBe(201);
       approvals++;
@@ -104,7 +120,9 @@ describe.skipIf(!E2E)("moment 6 / NN-06: approval while RabbitMQ is down is publ
     expect(brokerHealth()).not.toBe("healthy");
 
     const state = await login("state@skillpass.demo");
-    expect((await call("POST", `/batches/${batchId}/decisions`, state, { decision: "APPROVE" })).status).toBe(201);
+    const approved = await call("POST", `/batches/${batchId}/decisions`, state, { decision: "APPROVE" });
+    expect(approved.status, JSON.stringify(approved.body)).toBe(201);
+    expect((await wf.query(`SELECT stage FROM batches WHERE id = $1`, [batchId])).rows[0].stage).toBe("APPROVED");
 
     const outbox = async () =>
       (await wf.query(`SELECT event_id, published_at FROM outbox WHERE event_type = 'batch.approved' AND aggregate_id = $1`, [batchId])).rows;
@@ -116,7 +134,7 @@ describe.skipIf(!E2E)("moment 6 / NN-06: approval while RabbitMQ is down is publ
     expect((await cert.query(`SELECT count(*)::int n FROM certificates WHERE batch_id = $1`, [batchId])).rows[0].n).toBe(0);
 
     // NN-10: verification keeps answering with the broker down.
-    const v = await fetch(`${VERIFY}/api/verify/SP-0000-0000-00`);
+    const v = await fetchRetry(`${VERIFY}/api/verify/SP-0000-0000-00`);
     expect(v.status).toBe(200);
     expect(await v.json()).toEqual({ number: "SP-0000-0000-00", status: "NOT_FOUND" });
   }, 60_000);
@@ -141,7 +159,7 @@ describe.skipIf(!E2E)("moment 6 / NN-06: approval while RabbitMQ is down is publ
     // And the read side caught up: verification shows the new certificate as VALID.
     const number = certs[0]!.certificate_number as string;
     const v = await waitFor("verification shows VALID", async () => {
-      const body = (await (await fetch(`${VERIFY}/api/verify/${number}`)).json()) as { status: string };
+      const body = (await (await fetchRetry(`${VERIFY}/api/verify/${number}`)).json()) as { status: string };
       return body.status === "VALID" ? body : undefined;
     });
     expect(v).toMatchObject({ number, status: "VALID", holderName: expect.stringMatching(/^Moment Six/) });
