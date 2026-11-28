@@ -154,6 +154,12 @@ describe("mocks: partner webhook receiver", () => {
     expect(msgs.accepted[0]).toMatchObject({ eventId: "e-1", signatureValid: true, body });
   });
 
+  it("accepts a rotation header with several v1 values if any matches", async () => {
+    const body = "{}";
+    const res = await post("e-rot", body, `v1=${"0".repeat(64)},${sign("1700000000", body)}`);
+    expect(res.status).toBe(200);
+  });
+
   it("rejects a bad signature with 401 and does not accept it", async () => {
     const res = await post("e-2", "{}", "v1=" + "0".repeat(64));
     expect(res.status).toBe(401);

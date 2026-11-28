@@ -65,10 +65,15 @@ interface PartnerDelivery {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/** README 8.2: header may hold several comma-separated `v1=` values during secret rotation. */
 function verifySignature(secret: string, ts: string, body: string, header: string): boolean {
-  const expected = Buffer.from("v1=" + createHmac("sha256", secret).update(`${ts}.${body}`).digest("hex"));
-  const got = Buffer.from(header);
-  return got.length === expected.length && timingSafeEqual(got, expected);
+  const expected = createHmac("sha256", secret).update(`${ts}.${body}`).digest();
+  return header.split(",").some((part) => {
+    const [scheme, hex] = part.trim().split("=");
+    if (scheme !== "v1" || !hex) return false;
+    const got = Buffer.from(hex, "hex");
+    return got.length === expected.length && timingSafeEqual(got, expected);
+  });
 }
 
 export function buildApp(deps: MockDeps): Express {
