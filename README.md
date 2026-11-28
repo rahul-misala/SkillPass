@@ -21,7 +21,7 @@ SkillPass decides who qualifies for a certificate, gets the certificate to the c
 | certificate: issuance, render worker, cancel, correction → replace, signed downloads, event feed | **Done** | `batch.approved` → one `PENDING` per `(batchId, candidateId)` with a random `SP-XXXX-XXXX-XX` number → render jobs via outbox on `certificate.render` (own retry tiers and parking) → PDF + QR to a deterministic key → `VALID` + `certificate.issued` (full state, `aggregateVersion`) → `batch.issuance_completed` once (row-level counter). Sweeper re-queues stale `PENDING`. State-office cancel (final, A-18); `correction.approved` → new `VALID` + old `REPLACED` in one transaction. HMAC download links (30 days, A-09), `GET /internal/events?afterSeq=`. NN-02/03/04 and the lifecycle are DB constraints and triggers; audit is append-only. 41 integration tests: moments 4, 5, 8; NN-02/03/04. |
 | verification: projection, cache, public page, partner bulk API, rate limits, lookup log → webhooks, rebuild | **Done** | `certificate.*` → `certificate_status` (highest `aggregateVersion` wins; trigger forbids a lower version and CANCELLED/REPLACED → VALID). Redis cache with versioned write-through (Lua compare-and-set) and 30 s TTL. Server-rendered `/verify/:number` and `/api/verify/:number` (A-14 fields only, per-IP limit). `POST /partner/v1/verify`: hashed keys, per-partner token buckets by requests and lookups plus a concurrency cap (A-15), separate pool, read `FOR SHARE` from Postgres with the lookup recorded in the same tx. Revoke/replace → `partner.webhook.requested` for each partner that checked it (A-16). `POST /admin/rebuild` replays certificate's feed. 40 integration tests: NN-05/07/10, moments 6, 7, 10, 11. Admin key issue/revoke (FR-26) not built yet: the seeded demo key is used. |
 | mocks: WhatsApp, SMS, partner portal stand-ins | **Done** | Idempotency keys (same key → same result); faults: `offline`, `failureRate`, `latencyMs`, `timeout`, `lateReceiptMs`; receipt callbacks; partner receiver verifies HMAC and dedupes by event id |
-| web SPA + SSE | Not started | Vite template only |
+| web: plain functional SPA | **Done** (no SSE) | React Router pages at http://localhost:8080: login (demo accounts listed, JWT held in memory only), centre batches (create, CSV upload with 422 row/column errors, eligibility with reasons, submit), reviewer queue by deadline, batch view (candidates, rule version, revisions, decision history, approve / send back / reject with reason, state override), state office (rule versions, publish a new one, cancel a certificate by number), public verify with replaced-by link. Live updates by polling the open page every 3 s. API calls go through same-origin nginx paths `/api/{workflow,certificate,verification}/`, so no CORS. |
 
 ## Build scope for this submission
 
@@ -37,7 +37,7 @@ The full design is described below. For this submission some parts are simplifie
 - **Messaging:** RabbitMQ topic exchange, per-service quorum queues, retry and parking queues, transactional outbox and inbox in every service.
 - **Tracing:** a `correlationId` passed in HTTP and AMQP headers and written to every **pino** log line, so one ID follows a batch, certificate, message or event across services.
 - **Candidate access:** the **signed link** in the WhatsApp/SMS message is enough to download a PDF or request a correction.
-- **web:** plain React SPA with live updates over SSE.
+- **web:** plain React SPA. Live updates poll the open page every 3 s; SSE is planned (see [11](#11-known-limitations)).
 - **mocks:** WhatsApp, SMS and partner portal stand-ins with fault injection.
 - **Ops:** Docker Compose single-command start, demo data, and automated tests for the moments and non-negotiables.
 
@@ -753,6 +753,11 @@ The first concurrency test for Moment 3 passed even with the row lock removed, b
 - Migrations run at service startup. With several replicas they should run as a separate job (see [DEPLOYMENT.md](DEPLOYMENT.md#10-releases-and-operations)).
 - Fault-injection settings in the mocks are held in memory and reset on restart.
 - Messages and certificates are English only (A-25).
+- **web live updates poll, SSE is planned:** the open page refetches every 3 s; the SSE gateway described in 3.2 (FR-27) is not built.
+- **web session is in memory:** a page reload signs you out (the JWT is never written to storage).
+- **web course choice:** there is no course list API, so the centre and state office pick the course from their existing batches (or paste its ID).
+- **web cancel by number:** cancel takes the certificate ID and no API looks a certificate up by number, so the state office page resolves the number by scanning certificate's event feed. Fine for the demo; a lookup endpoint is the follow-up.
+- **Verification per-IP limit behind the web proxy:** verification does not trust `X-Forwarded-For` (`TRUST_PROXY` unset), so every browser using the SPA shares nginx's IP and one per-IP bucket (120/min).
 - workflow does not show issuance or delivery progress yet. It receives `certificate.issued`, `certificate.issuance_failed`, `batch.issuance_completed`, `notification.delivered` and `notification.failed`, but acks them as no-ops (logged as "not used by workflow yet"), so a batch's view stops at `APPROVED`. Issuance state lives in certificate and delivery state in notification.
 - Corrections and the rest of the stuck-work view (stuck issuance, failed deliveries and webhooks, parked messages) arrive in step 5; until then FR-16 is only partly met. For FR-19, certificate already applies `correction.approved` (replace in one transaction), but workflow does not yet take correction requests, so today only tests produce that event.
 - The signed download link is not yet in the WhatsApp/SMS message: notification sends the number and the public verify link. The state office can mint a 30-day link with `POST /certificates/:id/download-link`.
