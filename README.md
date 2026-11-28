@@ -320,6 +320,8 @@ Solid arrows are synchronous HTTP. Dotted arrows are asynchronous: events throug
 - One quorum queue per consumer service, bound to the event types it needs (for example `verification.events` ← `certificate.#`). Several instances of a service share its queue as competing consumers.
 - Retry: when a handler fails, the consumer republishes the message to `<svc>.retry.{5s,30s,5m}` with an incremented `x-attempt` header, then acks the original. The retry queues are TTL queues that dead-letter back to the main queue. After the last tier, or straight away for a message that fails schema validation, it moves to `<svc>.parking` with an `x-parked-reason` header, which raises an alert and shows in the stuck-work view.
 - Internal work queues (not domain events), for example `certificate.render`, `notification.send.whatsapp`, `notification.send.sms` and `notification.webhook`, are also fed by the outbox, so a work item is never created without its state change.
+- Long-horizon retries (WhatsApp/SMS/webhooks) are scheduled as rows in notification_db and claimed with SKIP LOCKED + lease; RabbitMQ TTL queues are only for short handler retries.
+- WORK_QUEUES.notification is unused by design.
 
 **Event envelope**
 

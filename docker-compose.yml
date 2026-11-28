@@ -95,6 +95,11 @@ services:
       DATABASE_URL: postgres://notification_user:${NOTIFICATION_DB_PASSWORD:-notification_pw}@postgres:5432/notification_db
       DEMO_PARTNER_WEBHOOK_URL: http://mocks:4005/partner/webhook
       DEMO_PARTNER_WEBHOOK_SECRET: ${DEMO_PARTNER_WEBHOOK_SECRET:-whsec_demo_0123456789abcdef}
+      WHATSAPP_URL: http://mocks:4005/whatsapp
+      SMS_URL: http://mocks:4005/sms
+      PROVIDER_CALLBACK_TOKEN: ${PROVIDER_CALLBACK_TOKEN:-dev-provider-callback-token-0123}
+      RECEIPT_CALLBACK_URL: http://notification:4003/providers/receipts
+      VERIFY_BASE_URL: ${VERIFY_BASE_URL:-http://localhost:4004}
     depends_on:
       <<: *service-deps
       mocks: { condition: service_healthy }
