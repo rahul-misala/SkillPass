@@ -3,6 +3,7 @@ import type { Logger } from "pino";
 import { createApp, errorHandler, healthRouter, type Db, type HealthCheck } from "@skillpass/shared";
 import { authRouter } from "./auth/routes.js";
 import { batchesRouter } from "./batches/routes.js";
+import { decisionsRouter } from "./decisions/routes.js";
 import { httpErrorHandler } from "./http/errors.js";
 import { rulesRouter } from "./rules/routes.js";
 
@@ -26,6 +27,7 @@ export function buildApp({ log, checks, features }: AppDeps): Express {
     app.use(authRouter(features));
     app.use(rulesRouter(features));
     app.use(batchesRouter(features));
+    app.use(decisionsRouter(features));
   }
   app.use(httpErrorHandler());
   app.use(errorHandler(log));

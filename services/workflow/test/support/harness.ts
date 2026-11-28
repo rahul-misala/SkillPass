@@ -107,3 +107,38 @@ export function csvRow(id: string, o: { att?: number; theory?: number; practical
   return `${id},Candidate ${id},2000-01-15,+919800000${id.replace(/\D/g, "").padStart(3, "0").slice(-3)},${o.att ?? 90},${o.theory ?? 70},${o.practical ?? 80}`;
 }
 export const csv = (...rows: string[]) => [HEADER, ...rows].join("\n");
+
+export const bearer = async (env: TestEnv, who: Who) => ({ authorization: `Bearer ${await env.token(who)}` });
+
+/** A Pune batch already in DISTRICT_REVIEW. Default: C001, C003 eligible; C002 fails attendance. */
+export async function submittedBatch(env: TestEnv, body = csv(csvRow("C001"), csvRow("C002", { att: 68 }), csvRow("C003"))) {
+  const { default: request } = await import("supertest");
+  const created = await request(env.app).post("/batches").set(await bearer(env, "centrePune")).send({ courseId: env.courseId });
+  const batchId: string = created.body.id;
+  const up = await request(env.app)
+    .put(`/batches/${batchId}/candidates`)
+    .set(await bearer(env, "centrePune"))
+    .set("content-type", "text/csv")
+    .send(body);
+  if (up.status !== 200) throw new Error(`upload failed: ${JSON.stringify(up.body)}`);
+  const sub = await request(env.app).post(`/batches/${batchId}/submit`).set(await bearer(env, "centrePune"));
+  if (sub.status !== 200) throw new Error(`submit failed: ${JSON.stringify(sub.body)}`);
+  return batchId;
+}
+
+/** POST a decision as `who`. */
+export async function decide(env: TestEnv, batchId: string, who: Who, decision: string, reason?: string, extra: object = {}) {
+  const { default: request } = await import("supertest");
+  return request(env.app)
+    .post(`/batches/${batchId}/decisions`)
+    .set(await bearer(env, who))
+    .send({ decision, ...(reason ? { reason } : {}), ...extra });
+}
+
+export async function stageOf(env: TestEnv, batchId: string): Promise<string> {
+  return (await q<{ stage: string }>(env, `SELECT stage FROM batches WHERE id = $1`, [batchId]))[0]!.stage;
+}
+
+export async function outboxCount(env: TestEnv, type: string, batchId: string): Promise<number> {
+  return (await q(env, `SELECT 1 FROM outbox WHERE event_type = $1 AND aggregate_id = $2`, [type, batchId])).length;
+}
