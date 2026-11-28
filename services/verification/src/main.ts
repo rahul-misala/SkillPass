@@ -12,7 +12,12 @@ import {
 } from "@skillpass/shared";
 import { Redis } from "ioredis";
 import { buildApp } from "./app.js";
+import { redisCache } from "./cache.js";
 import { loadEnv } from "./config.js";
+import { buildHandlers } from "./handlers.js";
+import { redisLimiter } from "./limits.js";
+import { httpFeed } from "./rebuild.js";
+import { createLookup } from "./verify/lookup.js";
 import { seed } from "./seed.js";
 
 const SERVICE = "verification";
@@ -34,9 +39,16 @@ const topology: TopologyOptions = {
 const broker = connectBroker(env.RABBITMQ_URL, topology, log);
 const relay = startOutboxRelay({ db: dbh.db, broker, log });
 
-// Feature handlers register here. Unhandled event types are parked, never dropped.
-const handlers: HandlerMap = {};
+const cache = redisCache(redis, { log });
+const limiter = redisLimiter(redis, { log });
+const partnerDbh = createDb(env.DATABASE_URL, env.PARTNER_DB_POOL);
+
+// Unhandled event types are parked, never dropped.
+const handlers: HandlerMap = buildHandlers({ cache, log });
 const consumer = startConsumer({ db: dbh.db, broker, topology, handlers, log });
+
+const trustProxy =
+  env.TRUST_PROXY === undefined ? undefined : /^\d+$/.test(env.TRUST_PROXY) ? Number(env.TRUST_PROXY) : env.TRUST_PROXY === "true" || env.TRUST_PROXY;
 
 const app = buildApp({
   log,
@@ -44,6 +56,15 @@ const app = buildApp({
     db: () => dbh.ping(),
     broker: () => broker.isConnected(),
     redis: async () => (await redis.ping()) === "PONG",
+  },
+  ...(trustProxy !== undefined ? { trustProxy } : {}),
+  features: {
+    lookup: createLookup({ db: dbh.db, cache, log }),
+    limiter,
+    publicPerIpPerMin: env.PUBLIC_IP_PER_MIN,
+    partnerDb: partnerDbh.db,
+    jwtSecret: env.JWT_SECRET,
+    rebuild: { db: dbh.db, cache, log, feed: httpFeed({ baseUrl: env.CERTIFICATE_FEED_URL, jwtSecret: env.JWT_SECRET }) },
   },
 });
 const server = app.listen(env.PORT, () => log.info({ port: env.PORT }, `${SERVICE} listening`));
@@ -55,6 +76,7 @@ async function shutdown(signal: string) {
   await relay.stop();
   await broker.close();
   redis.disconnect();
+  await partnerDbh.close();
   await dbh.close();
   process.exit(0);
 }
