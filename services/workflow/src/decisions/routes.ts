@@ -7,6 +7,7 @@ import { loadBatch, type Batch } from "../batches/access.js";
 import { transition } from "../batches/transition.js";
 import {
   batchRevisions,
+  centres,
   courses,
   decisions,
   DecisionKinds,
@@ -168,6 +169,7 @@ async function finalApprove(tx: Tx, batch: Batch, rev: Revision): Promise<Batch>
     .orderBy(asc(decisions.decidedAt));
   const after = await transition(tx, batch, { stage: "APPROVED", stageDueAt: null });
   const stateActor = chain.find((d) => d.stage === "STATE")!;
+  const [centre] = await tx.select({ name: centres.name }).from(centres).where(eq(centres.id, batch.centreId));
   await emit(
     tx,
     "batch.approved",
@@ -178,6 +180,7 @@ async function finalApprove(tx: Tx, batch: Batch, rev: Revision): Promise<Batch>
       courseId: batch.courseId,
       ruleVersion: rev.ruleVersion,
       centreId: batch.centreId,
+      ...(centre ? { centreName: centre.name } : {}),
       candidates: certifiable.map((x) => {
         const o = overrides.get(x.candidateId);
         return {

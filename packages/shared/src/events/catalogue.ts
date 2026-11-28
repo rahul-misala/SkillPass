@@ -84,6 +84,8 @@ export const EventPayloadSchemas = {
     courseId: id,
     ruleVersion: z.number().int().positive(),
     centreId: id,
+    /** Additive (schemaVersion 1): shown on the certificate. Consumers fall back to centreId. */
+    centreName: z.string().min(1).optional(),
     candidates: z
       .array(
         z.object({
@@ -149,6 +151,8 @@ export const EventPayloadSchemas = {
     error: z.string(),
     attempts: z.number().int().positive(),
   }),
+  /** Internal work item on the `certificate.render` queue (default exchange, never routed to web). */
+  "certificate.render_requested": z.object({ certificateId: id }),
   "batch.issuance_completed": z.object({
     batchId: id,
     revision: z.number().int().positive(),
@@ -220,6 +224,9 @@ export function parseEvent(raw: unknown): DomainEvent {
   return { ...env.data, payload: payload.data } as DomainEvent;
 }
 
+/** Work items, not domain events: never bound to any service's events queue. */
+export const INTERNAL_EVENT_TYPES: ReadonlySet<EventType> = new Set<EventType>(["certificate.render_requested"]);
+
 export type ServiceName = "workflow" | "certificate" | "notification" | "verification" | "web";
 
 /** README 3.4 "Consumers" column: which service queues bind which routing keys. */
@@ -240,7 +247,7 @@ export const CONSUMERS: Record<ServiceName, readonly EventType[]> = {
     "partner.key_revoked",
   ],
   verification: ["certificate.issued", "certificate.revoked", "certificate.replaced"],
-  web: EventTypes,
+  web: EventTypes.filter((t) => !INTERNAL_EVENT_TYPES.has(t)),
 };
 
 /** README 3.4 "Producer" column. */
@@ -263,6 +270,7 @@ export const PRODUCERS: Record<EventType, Exclude<ServiceName, "web">> = {
   "certificate.revoked": "certificate",
   "certificate.replaced": "certificate",
   "certificate.issuance_failed": "certificate",
+  "certificate.render_requested": "certificate",
   "batch.issuance_completed": "certificate",
   "partner.webhook.requested": "verification",
   "partner.key_revoked": "verification",

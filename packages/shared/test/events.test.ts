@@ -100,3 +100,9 @@ describe("event catalogue (README 3.4)", () => {
     );
   });
 });
+
+describe("internal work items", () => {
+  it("certificate.render_requested is never bound to a domain events queue", () => {
+    for (const keys of Object.values(CONSUMERS)) expect(keys).not.toContain("certificate.render_requested");
+  });
+});

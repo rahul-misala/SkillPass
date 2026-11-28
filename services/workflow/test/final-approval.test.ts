@@ -36,7 +36,7 @@ describe.skipIf(!enabled)("state final approval and override (FR-15, NN-04)", ()
       result: { attendancePct: 90, eligible: true, ruleVersion: 1 },
     });
     expect(ev.payload.candidates[0].override).toBeUndefined();
-    expect(ev.payload).toMatchObject({ revision: 1, ruleVersion: 1 });
+    expect(ev.payload).toMatchObject({ revision: 1, ruleVersion: 1, centreName: expect.any(String) });
     expect(ev.payload.approvalChain.map((d: { stage: string }) => d.stage)).toEqual(["DISTRICT", "DISTRICT", "STATE"]);
   });
 

@@ -7,7 +7,7 @@ import { EventSchemaError, parseEvent, type DomainEvent, type EventType } from "
 import { ATTEMPT_HEADER, PARKED_REASON_HEADER, queues, RETRY_TIERS } from "../events/queues.js";
 import { withCorrelation } from "../logger.js";
 import type { Broker } from "./connection.js";
-import { declareTopology, type TopologyOptions } from "./topology.js";
+import { declareTopology, mainQueueOf, type TopologyOptions } from "./topology.js";
 
 export interface HandlerContext {
   attempt: number;
@@ -57,7 +57,7 @@ export function startConsumer(opts: ConsumerOptions): Consumer {
   const { db, broker, topology, handlers, log } = opts;
   const svc = topology.service;
   const consumerName = opts.consumerName ?? svc;
-  const mainQueue = queues.main(svc);
+  const mainQueue = mainQueueOf(topology);
   let closing = false;
 
   // A dead channel throws on ack/nack; the broker then redelivers, which is the safe outcome.

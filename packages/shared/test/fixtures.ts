@@ -44,6 +44,7 @@ export const samplePayloads: Partial<Record<EventType, unknown>> = {
   "certificate.revoked": { ...cert, status: "CANCELLED", reason: "fake", actor, revokedAt: now },
   "certificate.replaced": { ...cert, status: "REPLACED", replacedByNumber: "SP-2026-000002" },
   "certificate.issuance_failed": { certificateId: "cert-1", batchId: "b1", candidateId: "cand-1", error: "render", attempts: 3 },
+  "certificate.render_requested": { certificateId: "cert-1" },
   "batch.issuance_completed": { batchId: "b1", revision: 1, issuedCount: 8 },
   "partner.webhook.requested": {
     partnerId: "p1", certificateNumber: "SP-2026-000001", newStatus: "CANCELLED",

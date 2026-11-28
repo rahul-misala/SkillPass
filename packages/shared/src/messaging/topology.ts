@@ -8,7 +8,14 @@ export interface TopologyOptions {
   bindings: readonly string[];
   /** Extra durable work queues owned by this service. */
   workQueues?: readonly string[];
+  /**
+   * Queue to consume instead of `<service>.events`, e.g. a work queue such as
+   * `certificate.render`. Retry tiers dead-letter back to it.
+   */
+  mainQueue?: string;
 }
+
+export const mainQueueOf = (opts: TopologyOptions): string => opts.mainQueue ?? queues.main(opts.service);
 
 const quorum = { "x-queue-type": "quorum" } as const;
 
@@ -18,7 +25,7 @@ const quorum = { "x-queue-type": "quorum" } as const;
  * Idempotent; safe to run on every (re)connect.
  */
 export async function declareTopology(ch: Channel, opts: TopologyOptions): Promise<void> {
-  const main = queues.main(opts.service);
+  const main = mainQueueOf(opts);
   await ch.assertExchange(EVENTS_EXCHANGE, "topic", { durable: true });
   await ch.assertQueue(main, { durable: true, arguments: { ...quorum } });
   for (const key of opts.bindings) await ch.bindQueue(main, EVENTS_EXCHANGE, key);
