@@ -80,6 +80,9 @@ services:
       PORT: 4002
       DATABASE_URL: postgres://certificate_user:${CERTIFICATE_DB_PASSWORD:-certificate_pw}@postgres:5432/certificate_db
       PDF_DIR: /data/pdf
+      VERIFY_BASE_URL: ${VERIFY_BASE_URL:-http://localhost:4004}
+      PUBLIC_BASE_URL: ${CERTIFICATE_PUBLIC_URL:-http://localhost:4002}
+      DOWNLOAD_LINK_SECRET: ${DOWNLOAD_LINK_SECRET:-dev-only-download-link-secret-0123456789}
     volumes:
       - pdf-data:/data/pdf
     depends_on: *service-deps

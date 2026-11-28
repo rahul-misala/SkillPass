@@ -24,6 +24,8 @@ COPY --from=build /app/packages/shared/dist packages/shared/dist
 COPY --from=build /app/services/certificate/package.json services/certificate/
 COPY --from=build /app/services/certificate/dist services/certificate/dist
 COPY --from=build /app/services/certificate/drizzle services/certificate/drizzle
+# A fresh named volume copies this directory's ownership, so the node user can write PDFs.
+RUN mkdir -p /data/pdf && chown node:node /data/pdf
 USER node
 WORKDIR /app/services/certificate
 ENV PORT=4002
