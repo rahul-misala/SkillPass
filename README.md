@@ -15,8 +15,9 @@ SkillPass decides who qualifies for a certificate, gets the certificate to the c
 | Append-only outbox (delete/truncate trigger) | **Done** | Migration `0001_outbox_append_only.sql` in every service |
 | Demo seed data (districts, centres, course, users, partner key, webhook endpoint) | **Done** | Idempotent seeds run at startup |
 | workflow: login, rules, batches, eligibility, approvals, override | **In progress** | Step 1 of the [build order](#4-build-order-and-why) |
-| certificate, notification, verification features | Not started | Health endpoints only |
-| mocks: fault injection API | **Partly done** | `GET/PUT /admin/faults/:provider`; provider stand-ins not yet built |
+| notification: WhatsApp → SMS fallback, receipts, signed partner webhooks | **Done** | Consumes `certificate.issued` and `partner.webhook.requested`; DB-scheduled retries (SKIP LOCKED + lease); late-receipt handling (A-12); HMAC webhooks with jittered backoff and 72h dead-letter. Integration tests against real Postgres, RabbitMQ and the mocks. State-office list/retry endpoints not built yet |
+| certificate, verification features | Not started | Health endpoints only |
+| mocks: WhatsApp, SMS, partner portal stand-ins | **Done** | Idempotency keys (same key → same result); faults: `offline`, `failureRate`, `latencyMs`, `timeout`, `lateReceiptMs`; receipt callbacks; partner receiver verifies HMAC and dedupes by event id |
 | web SPA + SSE | Not started | Vite template only |
 
 ## Build scope for this submission
