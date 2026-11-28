@@ -122,6 +122,8 @@ services:
     environment:
       NODE_ENV: production
       PORT: 4005
+      PROVIDER_CALLBACK_TOKEN: ${PROVIDER_CALLBACK_TOKEN:-dev-provider-callback-token-0123}
+      PARTNER_WEBHOOK_SECRET: ${DEMO_PARTNER_WEBHOOK_SECRET:-whsec_demo_0123456789abcdef}
     ports: ["4005:4005"]
     healthcheck: { test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:4005/health >/dev/null || exit 1"], <<: *node-health }
     restart: unless-stopped

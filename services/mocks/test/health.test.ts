@@ -3,7 +3,11 @@ import { describe, expect, it } from "vitest";
 import { createLogger } from "@skillpass/shared";
 import { buildApp } from "../src/app.js";
 
-const app = buildApp({ log: createLogger("mocks-test", "silent") });
+const app = buildApp({
+  log: createLogger("mocks-test", "silent"),
+  providerToken: "provider-token-0123456789",
+  partnerSecret: "whsec_test_0123456789abcdef",
+});
 
 describe("mocks", () => {
   it("GET /health returns 200", async () => {
