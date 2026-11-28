@@ -15,6 +15,20 @@
       "when": 1795844742779,
       "tag": "0001_outbox_append_only",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1795846950691,
+      "tag": "0002_workflow_core",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1795846957234,
+      "tag": "0003_append_only_history",
+      "breakpoints": true
     }
   ]
 }

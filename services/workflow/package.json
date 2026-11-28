@@ -13,17 +13,18 @@
   },
   "dependencies": {
     "@skillpass/shared": "*",
-    "express": "^5.3.0",
-    "zod": "^4.6.7",
+    "bcryptjs": "^3.0.3",
+    "csv-parse": "^7.0.3",
     "drizzle-orm": "^0.45.4",
+    "express": "^5.3.0",
     "pg": "^8.23.1",
-    "bcryptjs": "^3.0.3"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/express": "^5",
     "@types/node": "^22",
-    "@types/supertest": "*",
     "@types/pg": "*",
+    "@types/supertest": "*",
     "drizzle-kit": "^0.31.11",
     "supertest": "^7.3.2",
     "tsx": "^4.23.15",
