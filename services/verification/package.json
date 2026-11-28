@@ -8,8 +8,9 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "dev": "tsx watch src/main.ts",
     "start": "node dist/main.js",
-    "test": "vitest run",
-    "db:generate": "drizzle-kit generate"
+    "test": "vitest run --dir test --exclude \"test/integration/**\"",
+    "db:generate": "drizzle-kit generate",
+    "test:integration": "vitest run --dir test/integration --no-file-parallelism"
   },
   "dependencies": {
     "@skillpass/shared": "*",
