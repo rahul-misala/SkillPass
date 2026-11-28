@@ -67,7 +67,7 @@ describe.skipIf(!dbEnabled)("certificate lifecycle: cancel and replace", () => {
     pdf = await tempPdfDir();
     const store = fileStore(pdf.dir);
     handlers = buildHandlers({ renderQueue: "unused.render", store, verifyBaseUrl: VERIFY });
-    app = buildApp({ log, checks: {}, features: { db: db.db, jwtSecret: JWT_SECRET, linkSecret: LINK_SECRET, store } });
+    app = buildApp({ log, checks: {}, features: { db: db.db, jwtSecret: JWT_SECRET, linkSecret: LINK_SECRET, store, publicBaseUrl: "http://cert.test" } });
   });
   afterAll(async () => {
     await db?.drop();
