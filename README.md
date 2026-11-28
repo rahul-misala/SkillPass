@@ -19,7 +19,7 @@ SkillPass decides who qualifies for a certificate, gets the certificate to the c
 | workflow: corrections, full stuck-work view, consuming `certificate.*` / `notification.*` events | Not started | Workflow parks the `certificate.*` / `notification.*` events it is bound to until then. The stuck-work view covers stuck tasks only. |
 | notification: WhatsApp → SMS fallback, receipts, signed partner webhooks | **Done** | Consumes `certificate.issued` and `partner.webhook.requested`; DB-scheduled retries (SKIP LOCKED + lease); late-receipt handling (A-12); HMAC webhooks with jittered backoff and 72h dead-letter. Integration tests against real Postgres, RabbitMQ and the mocks. State-office list/retry endpoints not built yet |
 | certificate: issuance, render worker, cancel, correction → replace, signed downloads, event feed | **Done** | `batch.approved` → one `PENDING` per `(batchId, candidateId)` with a random `SP-XXXX-XXXX-XX` number → render jobs via outbox on `certificate.render` (own retry tiers and parking) → PDF + QR to a deterministic key → `VALID` + `certificate.issued` (full state, `aggregateVersion`) → `batch.issuance_completed` once (row-level counter). Sweeper re-queues stale `PENDING`. State-office cancel (final, A-18); `correction.approved` → new `VALID` + old `REPLACED` in one transaction. HMAC download links (30 days, A-09), `GET /internal/events?afterSeq=`. NN-02/03/04 and the lifecycle are DB constraints and triggers; audit is append-only. 41 integration tests: moments 4, 5, 8; NN-02/03/04. |
-| verification features | Not started | Health endpoint only |
+| verification: projection, cache, public page, partner bulk API, rate limits, lookup log → webhooks, rebuild | **Done** | `certificate.*` → `certificate_status` (highest `aggregateVersion` wins; trigger forbids a lower version and CANCELLED/REPLACED → VALID). Redis cache with versioned write-through (Lua compare-and-set) and 30 s TTL. Server-rendered `/verify/:number` and `/api/verify/:number` (A-14 fields only, per-IP limit). `POST /partner/v1/verify`: hashed keys, per-partner token buckets by requests and lookups plus a concurrency cap (A-15), separate pool, read `FOR SHARE` from Postgres with the lookup recorded in the same tx. Revoke/replace → `partner.webhook.requested` for each partner that checked it (A-16). `POST /admin/rebuild` replays certificate's feed. 40 integration tests: NN-05/07/10, moments 6, 7, 10, 11. Admin key issue/revoke (FR-26) not built yet: the seeded demo key is used. |
 | mocks: WhatsApp, SMS, partner portal stand-ins | **Done** | Idempotency keys (same key → same result); faults: `offline`, `failureRate`, `latencyMs`, `timeout`, `lateReceiptMs`; receipt callbacks; partner receiver verifies HMAC and dedupes by event id |
 | web SPA + SSE | Not started | Vite template only |
 
@@ -431,7 +431,7 @@ Routing key = event type. All events use the envelope above. "Full state" means 
 | 7 | Fake certificate cancelled | `certificate.revoked` → verification updates its projection and evicts the Redis cache (seconds) → `partner.webhook.requested` for each partner that checked it → notification retries a signed webhook for up to 72h |
 | 8 | Name correction | `correction.approved` → in one transaction, the new certificate is `VALID` and the old one `REPLACED → new`. Both events go out, and the audit keeps both. |
 | 9 | Officer on leave with 10 batches | Delegation reroutes tasks. The SLA scheduler (`SKIP LOCKED` polling of `due_at`) reassigns at 75% of the SLA and escalates when the deadline passes. |
-| 10 | 1,000 numbers in one request, abusive portal | A single `WHERE number = ANY($1)` query with Redis cache. A per-key Redis token bucket counts lookups and caps concurrent requests per key, giving `429` + `Retry-After`. A separate connection pool for partner traffic keeps public lookups unaffected. |
+| 10 | 1,000 numbers in one request, abusive portal | One `WHERE number IN (…)` query on a **separate connection pool**, read from Postgres `FOR SHARE` (not from the Redis cache, see [5](#5-key-technical-decisions)), with the partner's lookups recorded in the same transaction. A per-key Redis token bucket counts lookups and requests and caps concurrent requests per key, giving `429` + `Retry-After`; a refused request costs nothing, and other keys and the public page are unaffected. |
 | 11 | Verification data lost | Truncate the projection and replay certificate's retained outbox, in order, through a paged `/internal/events?afterSeq=` feed. The projection is deterministic (highest version wins), so it gives identical answers. |
 
 ---
@@ -445,7 +445,7 @@ Each step ends with its tests green and is committed on its own. The order follo
 | 0 | Monorepo, Compose, one database per service, `@skillpass/shared` (outbox, relay, inbox consumer, topology, JWT, validation, correlation logging, event catalogue) | Every service relies on the same reliability machinery. Building it once, with integration tests against real Postgres and RabbitMQ, means no service builds its own half-correct version. | **Done** |
 | 1 | **workflow:** login, versioned rules, batches and CSV upload, eligibility, submit and resubmit (revisions), district → quality → state decisions, override, `batch.approved` | Every certificate starts from `batch.approved`. This step holds the most non-negotiables (NN-01, 04, 08, 09, 12) and three of the moments (1, 2, 3), so it carries the most risk and goes first. | **Done** |
 | 2 | **certificate:** issuance per `(batchId, candidateId)`, random numbers, render queue, PDF + QR, `certificate.issued`, `batch.issuance_completed` | Consumes step 1's real events. NN-02, NN-03 and moment 5 live here. | **Done** (with step 5's cancel and replace) |
-| 3 | **verification:** projection, public page, partner bulk API, Redis cache, rate limits | This is the read path that must always work (NN-05, NN-10). It is built before notification so issued certificates can be checked as soon as they exist. | Planned |
+| 3 | **verification:** projection, public page, partner bulk API, Redis cache, rate limits | This is the read path that must always work (NN-05, NN-10). It is built before notification so issued certificates can be checked as soon as they exist. | **Done** |
 | 4 | **notification + mocks:** WhatsApp → SMS fallback, receipts, signed partner webhooks, fault injection | Unreliable outbound I/O. It needs real `certificate.*` and `partner.webhook.requested` events, and mocks that fail on demand. | Planned |
 | 5 | Cancel, corrections (replace), delegation, SLA scheduler, stuck-work view | These are lifecycle changes layered on flows that already work end to end (moments 7, 8, 9). | Planned |
 | 6 | **web:** SPA screens per actor and live updates over SSE | The UI goes last so it is built against APIs that are already stable. Until then every flow can be driven with `curl` and tests. | Planned |
@@ -471,6 +471,9 @@ Each step ends with its tests green and is committed on its own. The order follo
 | Tracing | `correlationId` in HTTP and AMQP headers, carried by `AsyncLocalStorage` into every pino log line | One ID follows a batch across services with plain log search. | No timing spans yet; OpenTelemetry is the next step. |
 | Cross-service data | Event-carried state transfer; no synchronous calls between services on any request path | A producer outage cannot block a consumer (NN-10, moment 6). | Payloads are larger. `batch.approved` carries every candidate. |
 | Verification read path | Its own database, Redis cache with explicit invalidation plus a 30 s TTL, and its own server-rendered page | Must keep working when everything else is down, and QR scans must not depend on the SPA. | Up to the TTL of staleness if an invalidation is lost (backstop only). |
+| Cache invalidation | Status events **write the new state through** to Redis with a version compare-and-set (Lua) instead of deleting the key; readers fill the cache with the same script | A plain `DEL` leaves a race: a reader loads VALID from Postgres, the revoke commits and deletes the key, then the reader writes VALID back for 30 s. With the version check, an older write is refused (NN-05). | The cache is written just before the projection commits; if the commit fails the event is redelivered and re-applied. |
+| Partner bulk path reads Postgres, not the cache | One transaction: `SELECT … FOR SHARE` on the requested rows, then insert `(partner_id, number)` into the lookup log, then commit. The public page keeps the cache. | **The revoke/webhook race.** If a partner read VALID from the cache while a revoke was being applied, the revoke handler could query the lookup log before the partner's lookup row committed: the partner would have seen VALID and never get the webhook (A-16). With `FOR SHARE`, the handler's `UPDATE` waits for the partner's transaction and then sees its lookup row, or runs first and the partner reads CANCELLED. A test holds a lookup open and proves the revoke waits and still notifies. | Partner lookups always hit Postgres (on their own pool); a revoke on a row being read waits for that read to commit, which takes milliseconds. |
+| Rate limits when Redis is down | Fall back to a per-process token bucket | Neither fails open (abuse reaches Postgres) nor rejects every caller (NN-10). | Limits are per instance, not global, until Redis returns. |
 
 ## 6. Local setup
 
@@ -509,7 +512,7 @@ On first start Postgres runs `infra/postgres/init/01-databases.sh`, which create
 | workflow | http://localhost:4001/health | identity, rules, batches, approvals |
 | certificate | http://localhost:4002/health | |
 | notification | http://localhost:4003/health | |
-| verification | http://localhost:4004/health | public verify page will be at `/verify/:number` |
+| verification | http://localhost:4004/health | public page `/verify/:number`, JSON `/api/verify/:number`, partner `POST /partner/v1/verify` (demo key `sp_demo_partner_key_0123456789abcdef`) |
 | mocks | http://localhost:4005/admin/faults | fault injection |
 | RabbitMQ UI | http://localhost:15672 | user `skillpass` / `skillpass` |
 | Postgres | `localhost:5432` | superuser `postgres` / `postgres`; per-service users in `.env.example` |
@@ -602,7 +605,7 @@ Authentication:
 
 ### 8.1 OpenAPI specification
 
-The full contract is in [`Docs/openapi.yaml`](Docs/openapi.yaml): every path with `x-status` (`built`, `in-progress`, `planned`), the event catalogue (envelope, one payload schema per event, producers, consumers and idempotency keys in `x-event-catalogue`), and the signed partner webhook with how to verify it.
+The full contract is in [`docs/openapi.yaml`](docs/openapi.yaml): every path with `x-status` (`built`, `in-progress`, `planned`), the event catalogue (envelope, one payload schema per event, producers, consumers and idempotency keys in `x-event-catalogue`), and the signed partner webhook with how to verify it.
 
 ### 8.2 Webhook signature guide
 
@@ -699,15 +702,17 @@ Concurrency tests fire requests with `Promise.all` against a real database. A mo
 | Moment 4 / FR-17: 75-candidate `batch.approved` delivered twice and re-emitted with a new event id → exactly 75 certificates and 75 render jobs; random, unique numbers | `certificate/test/integration/issuance.test.ts` | Messaging | **Exists** |
 | Moment 5: render worker dies after 30 of 75 → redelivery gives 75 `VALID`, same numbers, 75 `certificate.issued`, one `batch.issuance_completed`; half-written PDF overwritten; fresh jobs for `VALID` rows are no-ops (fails if the `PENDING` guard is removed); sweeper re-queues lost jobs; last attempt → `certificate.issuance_failed` | `certificate/test/integration/render-crash.test.ts` | Messaging | **Exists** |
 | FR-21, NN-07, moment 11: signed link → PDF; tampered, expired, foreign or extended link → 403; cancelled → 410; feed pages every domain event in `seq` order | `certificate/test/integration/download-feed.test.ts` | Service | **Exists** |
-| NN-05, Moment 7: cancelled certificate shows CANCELLED on page, API and cache within seconds | verification `projection` | Service + E2E | Planned (step 3) |
-| NN-07: minimal fields only; no search by name or phone; per-IP and per-key limits → 429 + `Retry-After` | verification `public`, `partner` | Service | Planned (step 3) |
-| Moment 10: 1,000 numbers in one request; abusive key limited while public lookups stay fast | verification `partner.load` | Service | Planned (step 3) |
-| NN-10, Moment 6: workflow and certificate stopped → verification still answers | E2E `outage` | E2E | Planned (step 3) |
+| NN-05, out-of-order: revoked/replaced never back to VALID when an older event is redelivered; v3 then v2 leaves v3; DB trigger rejects CANCELLED → VALID and a non-increasing version | `verification/test/integration/projection.test.ts` | Service | **Exists** |
+| NN-05, Moment 7: revoke replaces the cached VALID at once; a slow reader cannot write VALID back; Redis down → answers from Postgres | `verification/test/integration/cache.test.ts` | Service | **Exists** |
+| NN-07, A-14, A-21: only allow-listed fields; escaped server-rendered page; per-IP limit → 429 + `Retry-After`, other IPs unaffected | `verification/test/integration/public.test.ts` | Service | **Exists** |
+| Moment 10, FR-23/24, A-15: 1,000 numbers → 1,000 results in order; over lookups, requests or concurrency → 429 + `Retry-After`; other keys and the public page unaffected; 1,001 → 400; revoked key → 401 | `verification/test/integration/partner.test.ts` | Service | **Exists** |
+| Moment 7, FR-25, A-16: revoke/replace → one `partner.webhook.requested` per partner that checked it; stale or repeated events send nothing; a revoke during an open partner lookup waits and still notifies | `verification/test/integration/webhooks.test.ts` | Service | **Exists** |
+| NN-10, Moment 6: upstreams down → page, JSON and partner API answer, zero outbound HTTP calls or fetches on the read path | `verification/test/integration/isolation.test.ts` | Service | **Exists** (compose drill: `docker compose stop workflow certificate`, then curl) |
 | Moment 4, A-12: WhatsApp offline → SMS fallback; late receipt after fallback recorded; never two sends on one channel | notification `delivery` | Messaging + mocks | Planned (step 4) |
 | NN-11: webhook signature verifies with the guide's code; tampered body or old timestamp fails; retried until partner returns | notification `webhook` | Service + mocks | Planned (step 4) |
 | Moment 8, FR-18, A-18: cancel → `certificate.revoked`, final, 8 concurrent cancels → one 200; NN-01 actor from the token only; correction → new `VALID` + old `REPLACED` → new in one transaction, both events, audit kept; idempotent by `correctionId`; PDF failure leaves the old one `VALID` | `certificate/test/integration/lifecycle.test.ts` | Service | **Exists** |
 | Moment 9, NN-01, A-04/05/06: only assignee or live delegate decides; revoked or expired delegation → 403; delegate + delegator never two votes; least-loaded assignment; SLA reassign at 75%, escalate at the deadline to senior, else state stuck list; locked tasks skipped by a second scheduler | `workflow/test/delegation-sla.test.ts` (4 s SLAs from config; the SKIP LOCKED test fails if SKIP LOCKED is removed) | Service | **Exists** |
-| Moment 11 / FR-29: projection wiped and rebuilt → identical answers for every number | verification `rebuild` | E2E | Planned (step 7) |
+| Moment 11 / FR-29: snapshot every answer, lose/corrupt the projection and cache, replay the paged feed (duplicates, stale versions, non-certificate events) → identical answers; no webhooks re-sent; one run at a time; feed failure → FAILED | `verification/test/integration/rebuild.test.ts` (stub of certificate's feed) | Service | **Exists**; E2E against the real feed planned |
 
 ### Running
 
@@ -740,6 +745,11 @@ The first concurrency test for Moment 3 passed even with the row lock removed, b
 - Resubmitting a returned batch re-evaluates it against the current rule version (A-01), so a candidate eligible in revision 1 can become ineligible in revision 2.
 - A candidate may receive the same certificate on both WhatsApp and SMS if a late WhatsApp receipt arrives after the SMS fallback (A-12).
 - The verification cache can serve a stale status for up to 30 seconds if an invalidation is lost; normal propagation is seconds (A-19).
+- **Rebuild NOT_FOUND window:** a rebuild truncates the projection and then replays page by page, so until the replay reaches a number, a lookup that misses the Redis cache answers `NOT_FOUND` (it never answers VALID for a cancelled certificate). This fits moment 11, where the data is already lost; a shadow table swapped in at the end would remove the window.
+- **Course shows the course ID:** `certificate.*` events carry `courseId` only, so the verify page and API show the ID in the `course` field (A-14 asks for the course). Adding an optional `courseName` to `batch.approved` and the certificate state, without breaking either, is the follow-up.
+- The rebuild calls certificate's feed with a short-lived `SYSTEM` token; the feed currently accepts `STATE_OFFICE` only, so a rebuild against the real feed fails with 403 until it also accepts `SYSTEM`.
+- Partner API keys cannot yet be issued, rotated or revoked through the API (FR-26 is planned); the seeded demo key is used.
+- Partner limits are per instance while Redis is unreachable (in-memory fallback).
 - Outbox and inbox tables grow without limit. The outbox is kept on purpose as the event log; inbox rows older than the longest retry window could be pruned, but no pruning job exists yet.
 - Migrations run at service startup. With several replicas they should run as a separate job (see [DEPLOYMENT.md](DEPLOYMENT.md#10-releases-and-operations)).
 - Fault-injection settings in the mocks are held in memory and reset on restart.
