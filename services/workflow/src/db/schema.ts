@@ -5,6 +5,7 @@ import {
   date,
   doublePrecision,
   foreignKey,
+  index,
   integer,
   jsonb,
   pgEnum,
@@ -13,7 +14,9 @@ import {
   text,
   timestamp,
   unique,
+  uniqueIndex,
   uuid,
+  type AnyPgColumn,
 } from "drizzle-orm/pg-core";
 import { Roles } from "@skillpass/shared";
 import type { RuleDefinition } from "../rules/definition.js";
@@ -26,6 +29,8 @@ export const districts = pgTable("districts", {
   id: uuid("id").primaryKey().defaultRandom(),
   code: text("code").notNull().unique(),
   name: text("name").notNull(),
+  // A-04: escalation target when a district task passes its deadline.
+  seniorOfficerId: uuid("senior_officer_id").references((): AnyPgColumn => users.id),
 });
 
 export const centres = pgTable("centres", {
@@ -245,6 +250,8 @@ export const decisions = pgTable(
       .references(() => users.id),
     actorRole: userRole("actor_role").notNull(),
     decision: decisionKind("decision").notNull(),
+    /** A-06: set when a delegate acts; the vote counts as this officer's. */
+    onBehalfOf: uuid("on_behalf_of").references(() => users.id),
     reason: text("reason"),
     ruleVersion: integer("rule_version").notNull(),
     decidedAt: timestamp("decided_at", { withTimezone: true }).notNull().defaultNow(),
@@ -279,5 +286,72 @@ export const eligibilityOverrides = pgTable(
       foreignColumns: [revisionCandidates.revisionId, revisionCandidates.candidateId],
     }),
     check("eligibility_overrides_reason_present", sql`length(trim(${t.reason})) > 0`),
+  ],
+);
+
+export const TaskStatuses = ["OPEN", "DONE", "CANCELLED"] as const;
+export const taskStatus = pgEnum("task_status", TaskStatuses);
+
+/**
+ * FR-11/13/14: one review task per required vote. Only the assignee, or their
+ * active delegate, may decide on it. assignee_id NULL = in the state office's stuck list.
+ */
+export const reviewTasks = pgTable(
+  "review_tasks",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    batchId: uuid("batch_id")
+      .notNull()
+      .references(() => batches.id),
+    revisionId: uuid("revision_id")
+      .notNull()
+      .references(() => batchRevisions.id),
+    stage: reviewStage("stage").notNull(),
+    assigneeId: uuid("assignee_id").references(() => users.id),
+    status: taskStatus("status").notNull().default("OPEN"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    dueAt: timestamp("due_at", { withTimezone: true }).notNull(),
+    slaReassignedAt: timestamp("sla_reassigned_at", { withTimezone: true }),
+    /** A-05: who the SLA move took this task from; they get no other task on this revision. */
+    slaFromId: uuid("sla_from_id").references(() => users.id),
+    escalatedAt: timestamp("escalated_at", { withTimezone: true }),
+    decisionId: uuid("decision_id").references(() => decisions.id),
+    version: integer("version").notNull().default(1),
+  },
+  (t) => [
+    check("review_tasks_done_has_decision", sql`(${t.status} = 'DONE') = (${t.decisionId} IS NOT NULL)`),
+    check("review_tasks_due_after_created", sql`${t.dueAt} > ${t.createdAt}`),
+    // One open task per person per stage of a revision.
+    uniqueIndex("review_tasks_one_open_per_assignee")
+      .on(t.revisionId, t.stage, t.assigneeId)
+      .where(sql`${t.status} = 'OPEN'`),
+    index("review_tasks_open_due_idx").on(t.dueAt).where(sql`${t.status} = 'OPEN'`),
+    index("review_tasks_open_assignee_idx").on(t.assigneeId).where(sql`${t.status} = 'OPEN'`),
+  ],
+);
+
+/** FR-13, A-06: hand a queue to a same-district colleague for [valid_from, valid_to). */
+export const delegations = pgTable(
+  "delegations",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    fromOfficerId: uuid("from_officer_id")
+      .notNull()
+      .references(() => users.id),
+    toOfficerId: uuid("to_officer_id")
+      .notNull()
+      .references(() => users.id),
+    validFrom: timestamp("valid_from", { withTimezone: true }).notNull(),
+    validTo: timestamp("valid_to", { withTimezone: true }).notNull(),
+    revokedAt: timestamp("revoked_at", { withTimezone: true }),
+    startedEmitted: boolean("started_emitted").notNull().default(false),
+    endedEmitted: boolean("ended_emitted").notNull().default(false),
+    version: integer("version").notNull().default(1),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    check("delegations_window", sql`${t.validTo} > ${t.validFrom}`),
+    check("delegations_not_self", sql`${t.fromOfficerId} <> ${t.toOfficerId}`),
+    index("delegations_to_idx").on(t.toOfficerId),
   ],
 );

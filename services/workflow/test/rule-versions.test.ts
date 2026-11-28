@@ -1,6 +1,6 @@
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { bearer, csv, csvRow, decide, enabled, q, setup, submittedBatch, type TestEnv } from "./support/harness.js";
+import { approveDistrict, bearer, csv, csvRow, decide, districtRoles, enabled, q, setup, submittedBatch, type TestEnv } from "./support/harness.js";
 
 // Moment 2 / FR-02, FR-03, A-01: raising the pass mark never re-judges a batch already submitted.
 describe.skipIf(!enabled)("rule change mid-flight (M2)", () => {
@@ -17,11 +17,13 @@ describe.skipIf(!enabled)("rule change mid-flight (M2)", () => {
   it("decided and in-flight batches keep v1; a new batch uses v2; every decision stores its version", async () => {
     // Batch A: decided entirely under v1.
     const a = await submittedBatch(env, rows());
-    for (const who of ["off1", "off2", "state"] as const) await decide(env, a, who, "APPROVE");
+    await approveDistrict(env, a);
+    await decide(env, a, "state", "APPROVE");
 
     // Batch C: submitted under v1, still in review when the rule changes.
     const c = await submittedBatch(env, rows());
-    await decide(env, c, "off1", "APPROVE");
+    const [c1, c2] = await districtRoles(env, c);
+    await decide(env, c, c1, "APPROVE");
 
     const v2 = await request(env.app)
       .post(`/courses/${env.courseId}/rules`)
@@ -31,8 +33,8 @@ describe.skipIf(!enabled)("rule change mid-flight (M2)", () => {
 
     // Batch B: submitted after the change.
     const b = await submittedBatch(env, rows());
-    await decide(env, c, "off2", "APPROVE");
-    for (const who of ["off1", "off2"] as const) await decide(env, b, who, "APPROVE");
+    await decide(env, c, c2, "APPROVE");
+    await approveDistrict(env, b);
 
     const elig = async (id: string) => (await request(env.app).get(`/batches/${id}/eligibility`).set(await bearer(env, "state"))).body;
     expect((await elig(a)).ruleVersion).toBe(1);
@@ -53,7 +55,7 @@ describe.skipIf(!enabled)("rule change mid-flight (M2)", () => {
 
   it("a returned batch is re-judged against the rule current at resubmission (A-01)", async () => {
     const r = await submittedBatch(env, rows()); // now pinned to v2
-    await decide(env, r, "off1", "RETURN", "check C002");
+    await decide(env, r, (await districtRoles(env, r))[0], "RETURN", "check C002");
     await request(env.app)
       .post(`/courses/${env.courseId}/rules`)
       .set(await bearer(env, "state"))

@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray } from "drizzle-orm";
+import { and, asc, desc, eq, sql } from "drizzle-orm";
 import express, { Router } from "express";
 import { z } from "zod";
 import { requireAuth, requireRole, validate } from "@skillpass/shared";
@@ -12,6 +12,7 @@ import {
   decisions,
   eligibilityOverrides,
   revisionCandidates,
+  reviewTasks,
 } from "../db/schema.js";
 import { claims } from "../http/context.js";
 import { conflict, HttpError, notFound } from "../http/errors.js";
@@ -38,7 +39,7 @@ const PatchBody = z
   .strict()
   .refine((o) => Object.keys(o).length > 0, "nothing to change");
 
-export function batchesRouter({ db, jwtSecret }: FeatureDeps): Router {
+export function batchesRouter({ db, jwtSecret, sla }: FeatureDeps): Router {
   const r = Router();
   r.use(["/batches", "/queue"], requireAuth(jwtSecret));
 
@@ -73,7 +74,13 @@ export function batchesRouter({ db, jwtSecret }: FeatureDeps): Router {
     assertView(claims(req), batch);
     const revisions = await db.select().from(batchRevisions).where(eq(batchRevisions.batchId, batchId)).orderBy(asc(batchRevisions.revision));
     const history = await db.select().from(decisions).where(eq(decisions.batchId, batchId)).orderBy(asc(decisions.decidedAt));
-    res.json({ ...batch, revisions, decisions: history });
+    // FR-07: who holds it now.
+    const holders = await db
+      .select({ taskId: reviewTasks.id, stage: reviewTasks.stage, assigneeId: reviewTasks.assigneeId, dueAt: reviewTasks.dueAt })
+      .from(reviewTasks)
+      .where(and(eq(reviewTasks.batchId, batchId), eq(reviewTasks.status, "OPEN")))
+      .orderBy(asc(reviewTasks.dueAt));
+    res.json({ ...batch, revisions, decisions: history, openTasks: holders });
   });
 
   // FR-04/05: replace the working set from a CSV, all rows or none.
@@ -157,28 +164,24 @@ export function batchesRouter({ db, jwtSecret }: FeatureDeps): Router {
 
   r.post("/batches/:batchId/submit", validate("params", BatchParams), async (req, res) => {
     const { batchId } = req.params as z.infer<typeof BatchParams>;
-    res.json(await submitBatch(db, batchId, claims(req)));
+    res.json(await submitBatch(db, sla, batchId, claims(req)));
   });
 
-  // FR-11: what is waiting for me, ordered by deadline.
+  // FR-11/13: my open tasks plus those of officers who delegated to me now, by deadline.
   r.get("/queue", async (req, res) => {
     const c = claims(req);
-    const stageFor = { DISTRICT_OFFICER: "DISTRICT_REVIEW", QUALITY: "QUALITY_REVIEW", STATE_OFFICE: "STATE_REVIEW" } as const;
-    const stage = stageFor[c.role as keyof typeof stageFor];
-    if (!stage) throw new HttpError(403, "no review queue for this role");
-    const rows = await db.select().from(batches).where(inArray(batches.stage, [stage])).orderBy(asc(batches.stageDueAt));
-    const mine = rows.filter((b) => canView(c, b));
-    const decided = mine.length
-      ? await db
-          .select({ batchId: decisions.batchId, revisionId: decisions.revisionId })
-          .from(decisions)
-          .where(and(eq(decisions.actorId, c.sub), inArray(decisions.batchId, mine.map((b) => b.id))))
-      : [];
-    const revs = mine.length
-      ? await db.select().from(batchRevisions).where(inArray(batchRevisions.batchId, mine.map((b) => b.id)))
-      : [];
-    const currentRev = new Map(mine.map((b) => [b.id, revs.find((rv) => rv.batchId === b.id && rv.revision === b.currentRevision)?.id]));
-    res.json(mine.filter((b) => !decided.some((d) => d.batchId === b.id && d.revisionId === currentRev.get(b.id))));
+    if (!["DISTRICT_OFFICER", "QUALITY", "STATE_OFFICE"].includes(c.role)) throw new HttpError(403, "no review queue for this role");
+    const rows = await db.execute(sql`
+      SELECT t.id AS "taskId", t.batch_id AS "batchId", t.stage, t.due_at AS "dueAt",
+             CASE WHEN t.assignee_id = ${c.sub} THEN NULL ELSE t.assignee_id END AS "onBehalfOf"
+        FROM review_tasks t
+       WHERE t.status = 'OPEN'
+         AND (t.assignee_id = ${c.sub}
+              OR t.assignee_id IN (SELECT g.from_officer_id FROM delegations g
+                                    WHERE g.to_officer_id = ${c.sub} AND g.revoked_at IS NULL
+                                      AND g.valid_from <= now() AND now() < g.valid_to))
+       ORDER BY t.due_at`);
+    res.json(rows.rows);
   });
 
   return r;

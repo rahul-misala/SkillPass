@@ -29,6 +29,27 @@
       "when": 1795846957234,
       "tag": "0003_append_only_history",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1795848166772,
+      "tag": "0004_tasks_delegations",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1795848171906,
+      "tag": "0005_delegation_constraints",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1795848693403,
+      "tag": "0006_task_sla_from",
+      "breakpoints": true
     }
   ]
 }

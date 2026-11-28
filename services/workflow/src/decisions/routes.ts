@@ -1,4 +1,4 @@
-import { and, asc, eq } from "drizzle-orm";
+import { and, asc, eq, or, sql } from "drizzle-orm";
 import { Router } from "express";
 import { z } from "zod";
 import { requireAuth, requireRole, validate, type Claims, type Db, type Tx } from "@skillpass/shared";
@@ -13,11 +13,13 @@ import {
   DecisionKinds,
   eligibilityOverrides,
   revisionCandidates,
+  reviewTasks,
   type ReviewStage,
 } from "../db/schema.js";
 import { actorOf, claims, emit } from "../http/context.js";
 import { conflict, forbidden, isUniqueViolation, notFound } from "../http/errors.js";
-import { DISTRICT_VOTES_REQUIRED, dueAt } from "../policy.js";
+import { DISTRICT_VOTES_REQUIRED, dueAt, VOTES_FOR_STAGE, type SlaConfig } from "../policy.js";
+import { cancelOpenTasks, claimTask, openTasks } from "../tasks/assign.js";
 
 const BatchParams = z.object({ batchId: z.uuid() });
 const reason = z.string().trim().min(1).max(1000);
@@ -42,6 +44,7 @@ const asEventDecision = (d: DecisionRow) => ({
   stage: d.stage,
   decision: d.decision,
   ...(d.reason ? { reason: d.reason } : {}),
+  ...(d.onBehalfOf ? { onBehalfOf: d.onBehalfOf } : {}),
   decidedAt: d.decidedAt.toISOString(),
 });
 
@@ -60,7 +63,7 @@ type Revision = Awaited<ReturnType<typeof currentRevision>>;
  * role/district/stage check, the vote count and the transition see one consistent
  * state; without the lock two concurrent approvals would each count only their own.
  */
-export async function recordDecision(db: Db, batchId: string, c: Claims, body: z.infer<typeof DecisionBody>) {
+export async function recordDecision(db: Db, sla: SlaConfig, batchId: string, c: Claims, body: z.infer<typeof DecisionBody>) {
   return db.transaction(async (tx) => {
     const batch = await loadBatch(tx, batchId, true);
     const review = REVIEW[batch.stage as keyof typeof REVIEW];
@@ -69,11 +72,21 @@ export async function recordDecision(db: Db, batchId: string, c: Claims, body: z
     if (review.stage === "DISTRICT" && c.districtId !== batch.districtId) throw forbidden("batch is in another district");
 
     const rev = await currentRevision(tx, batch);
+    // FR-13/14, NN-01: only the task's assignee, or their live delegate (DB clock), may act.
+    const claim = await claimTask(tx, rev.id, review.stage, c.sub);
+    if (!claim) throw forbidden("no open task on this batch is assigned or delegated to you");
+    const counted = claim.onBehalfOf ?? c.sub;
+    // A-06: one counted vote per officer, whoever casts it.
     const [already] = await tx
       .select({ id: decisions.id })
       .from(decisions)
-      .where(and(eq(decisions.revisionId, rev.id), eq(decisions.actorId, c.sub)));
-    if (already) throw forbidden("you have already decided on this revision");
+      .where(
+        and(
+          eq(decisions.revisionId, rev.id),
+          or(eq(decisions.actorId, c.sub), eq(decisions.actorId, counted), eq(decisions.onBehalfOf, counted)),
+        ),
+      );
+    if (already) throw forbidden("this officer has already decided on this revision");
 
     let row: DecisionRow;
     try {
@@ -85,15 +98,20 @@ export async function recordDecision(db: Db, batchId: string, c: Claims, body: z
           stage: review.stage,
           actorId: c.sub,
           actorRole: c.role,
+          onBehalfOf: claim.onBehalfOf,
           decision: body.decision,
           reason: body.reason ?? null,
           ruleVersion: rev.ruleVersion,
         })
         .returning()) as [DecisionRow];
     } catch (err) {
-      if (isUniqueViolation(err, "decisions_revision_actor_unique")) throw forbidden("you have already decided on this revision");
+      if (isUniqueViolation(err)) throw forbidden("this officer has already decided on this revision");
       throw err;
     }
+    await tx
+      .update(reviewTasks)
+      .set({ status: "DONE", decisionId: row.id, version: sql`${reviewTasks.version} + 1` })
+      .where(and(eq(reviewTasks.id, claim.task.id), eq(reviewTasks.status, "OPEN")));
 
     const votes = await tx
       .select()
@@ -103,15 +121,17 @@ export async function recordDecision(db: Db, batchId: string, c: Claims, body: z
     const matching = votes.filter((v) => v.decision === body.decision);
     const needed = review.stage === "DISTRICT" ? DISTRICT_VOTES_REQUIRED : 1;
     const agg = (b: Batch) => ({ type: "batch", id: batchId, version: b.version });
-    const actor = actorOf(c);
+    const actor = { ...actorOf(c), ...(claim.onBehalfOf ? { onBehalfOf: claim.onBehalfOf } : {}) };
     let after = batch;
 
     if (body.decision === "RETURN") {
       // A-03: one send-back is enough; it ends this revision and voids its pending votes.
       after = await transition(tx, batch, { stage: "RETURNED", stageDueAt: null });
+      await cancelOpenTasks(tx, rev.id);
       await emit(tx, "batch.returned", agg(after), { batchId, revision: rev.revision, stage: review.stage, reason: body.reason!, actor }, actor);
     } else if (body.decision === "REJECT" && matching.length >= needed) {
       after = await transition(tx, batch, { stage: "REJECTED", stageDueAt: null });
+      await cancelOpenTasks(tx, rev.id);
       await emit(
         tx,
         "batch.rejected",
@@ -128,11 +148,14 @@ export async function recordDecision(db: Db, batchId: string, c: Claims, body: z
     } else if (body.decision === "APPROVE" && matching.length >= needed) {
       if (review.stage === "STATE") {
         after = await finalApprove(tx, batch, rev);
+        await cancelOpenTasks(tx, rev.id);
       } else {
         const [course] = await tx.select().from(courses).where(eq(courses.id, batch.courseId));
         const toQuality = review.stage === "DISTRICT" && rev.candidateCount > course!.qualityThreshold; // A-02
         const next = toQuality ? "QUALITY" : "STATE";
-        after = await transition(tx, batch, { stage: `${next}_REVIEW`, stageDueAt: dueAt(next) });
+        after = await transition(tx, batch, { stage: `${next}_REVIEW`, stageDueAt: dueAt(sla, next) });
+        await cancelOpenTasks(tx, rev.id);
+        await openTasks(tx, after, rev.id, next, sla, VOTES_FOR_STAGE[next]);
         await emit(
           tx,
           "batch.stage_changed",
@@ -141,6 +164,13 @@ export async function recordDecision(db: Db, batchId: string, c: Claims, body: z
           actor,
         );
       }
+    } else {
+      // No outcome yet. If every task is used up (a split district vote), open a tie-break task.
+      const [open] = await tx
+        .select({ id: reviewTasks.id })
+        .from(reviewTasks)
+        .where(and(eq(reviewTasks.revisionId, rev.id), eq(reviewTasks.stage, review.stage), eq(reviewTasks.status, "OPEN")));
+      if (!open) await openTasks(tx, batch, rev.id, review.stage, sla, 1);
     }
     return { decision: row, stage: after.stage, version: after.version };
   });
@@ -206,13 +236,13 @@ async function finalApprove(tx: Tx, batch: Batch, rev: Revision): Promise<Batch>
   return after;
 }
 
-export function decisionsRouter({ db, jwtSecret }: FeatureDeps): Router {
+export function decisionsRouter({ db, jwtSecret, sla }: FeatureDeps): Router {
   const r = Router();
   r.use("/batches", requireAuth(jwtSecret));
 
   r.post("/batches/:batchId/decisions", validate("params", BatchParams), validate("body", DecisionBody), async (req, res) => {
     const { batchId } = req.params as z.infer<typeof BatchParams>;
-    res.status(201).json(await recordDecision(db, batchId, claims(req), req.body as z.infer<typeof DecisionBody>));
+    res.status(201).json(await recordDecision(db, sla, batchId, claims(req), req.body as z.infer<typeof DecisionBody>));
   });
 
   // FR-15: override one ineligible candidate, state office only, at STATE_REVIEW only.

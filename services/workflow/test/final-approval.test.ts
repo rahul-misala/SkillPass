@@ -1,14 +1,14 @@
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { parseEvent } from "@skillpass/shared";
-import { bearer, csv, csvRow, decide, enabled, q, setup, stageOf, submittedBatch, type TestEnv } from "./support/harness.js";
+import { approveDistrict, bearer, csv, csvRow, decide, enabled, q, setup, stageOf, submittedBatch, type TestEnv } from "./support/harness.js";
 
 describe.skipIf(!enabled)("state final approval and override (FR-15, NN-04)", () => {
   let env: TestEnv;
   const toState = async (body?: string) => {
     const b = await submittedBatch(env, body);
-    await decide(env, b, "off1", "APPROVE");
-    await decide(env, b, "off2", "APPROVE");
+    await approveDistrict(env, b);
+    
     return b;
   };
   const override = async (b: string, who: "state" | "off1" | "quality", body: object) =>
@@ -80,8 +80,8 @@ describe.skipIf(!enabled)("state final approval and override (FR-15, NN-04)", ()
   it("a batch of more than 50 goes district -> quality -> state (A-02)", async () => {
     const rows = Array.from({ length: 51 }, (_, i) => csvRow(`Q${String(i).padStart(3, "0")}`));
     const b = await submittedBatch(env, csv(...rows));
-    await decide(env, b, "off1", "APPROVE");
-    await decide(env, b, "off2", "APPROVE");
+    await approveDistrict(env, b);
+    
     expect(await stageOf(env, b)).toBe("QUALITY_REVIEW");
     expect((await decide(env, b, "state", "APPROVE")).status).toBe(403); // not yet
     expect((await decide(env, b, "quality", "APPROVE")).body.stage).toBe("STATE_REVIEW");

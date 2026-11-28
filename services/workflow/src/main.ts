@@ -13,6 +13,7 @@ import {
 import { buildApp } from "./app.js";
 import { loadEnv } from "./config.js";
 import { seed } from "./seed.js";
+import { startSlaScheduler } from "./tasks/sla.js";
 
 const SERVICE = "workflow";
 const env = loadEnv();
@@ -30,6 +31,10 @@ const topology: TopologyOptions = {
 const broker = connectBroker(env.RABBITMQ_URL, topology, log);
 const relay = startOutboxRelay({ db: dbh.db, broker, log });
 
+// A-05 SLA scheduler: reassign at 75%, escalate at the deadline. Safe with many replicas (SKIP LOCKED).
+const sla = { DISTRICT: env.SLA_DISTRICT_SECONDS, QUALITY: env.SLA_QUALITY_SECONDS, STATE: env.SLA_STATE_SECONDS };
+const scheduler = startSlaScheduler(dbh.db, log, env.SLA_POLL_MS);
+
 // Feature handlers register here. Unhandled event types are parked, never dropped.
 const handlers: HandlerMap = {};
 const consumer = startConsumer({ db: dbh.db, broker, topology, handlers, log });
@@ -40,7 +45,7 @@ const app = buildApp({
     db: () => dbh.ping(),
     broker: () => broker.isConnected(),
   },
-  features: { db: dbh.db, jwtSecret: env.JWT_SECRET, jwtTtl: env.JWT_TTL },
+  features: { db: dbh.db, jwtSecret: env.JWT_SECRET, jwtTtl: env.JWT_TTL, sla },
 });
 const server = app.listen(env.PORT, () => log.info({ port: env.PORT }, `${SERVICE} listening`));
 
@@ -48,6 +53,7 @@ async function shutdown(signal: string) {
   log.info({ signal }, "shutting down");
   server.close();
   await consumer.close();
+  scheduler.stop();
   await relay.stop();
   await broker.close();
   await dbh.close();

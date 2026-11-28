@@ -2,7 +2,7 @@ import bcrypt from "bcryptjs";
 import type { Logger } from "pino";
 import type { Db, Role } from "@skillpass/shared";
 import type { Env } from "./config.js";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { centres, courseRules, courses, districts, users } from "./db/schema.js";
 
 const D1 = "00000000-0000-4000-8000-00000000d001";
@@ -70,6 +70,16 @@ export async function seed(db: Db, env: Env, log: Logger): Promise<void> {
         reason: "Initial rule from the course syllabus",
       })
       .onConflictDoNothing();
+
+    // A-04: each district's senior officer (escalation target). Only set when unset.
+    for (const [district, email] of [
+      [D1, "officer1.pune@skillpass.demo"],
+      [D2, "officer1.nashik@skillpass.demo"],
+    ] as const) {
+      await tx.execute(sql`
+        UPDATE districts SET senior_officer_id = (SELECT id FROM users WHERE email = ${email})
+         WHERE id = ${district} AND senior_officer_id IS NULL`);
+    }
     log.info({ newUsers: inserted.length }, "workflow demo data seeded");
   });
 }

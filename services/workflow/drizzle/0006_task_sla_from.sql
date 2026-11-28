@@ -1,0 +1,2 @@
+ALTER TABLE "review_tasks" ADD COLUMN "sla_from_id" uuid;--> statement-breakpoint
+ALTER TABLE "review_tasks" ADD CONSTRAINT "review_tasks_sla_from_id_users_id_fk" FOREIGN KEY ("sla_from_id") REFERENCES "public"."users"("id") ON DELETE no action ON UPDATE no action;

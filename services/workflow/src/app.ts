@@ -5,12 +5,15 @@ import { authRouter } from "./auth/routes.js";
 import { batchesRouter } from "./batches/routes.js";
 import { decisionsRouter } from "./decisions/routes.js";
 import { httpErrorHandler } from "./http/errors.js";
+import type { SlaConfig } from "./policy.js";
 import { rulesRouter } from "./rules/routes.js";
+import { tasksRouter } from "./tasks/routes.js";
 
 export interface FeatureDeps {
   db: Db;
   jwtSecret: string;
   jwtTtl: string;
+  sla: SlaConfig;
 }
 
 export interface AppDeps {
@@ -28,6 +31,7 @@ export function buildApp({ log, checks, features }: AppDeps): Express {
     app.use(rulesRouter(features));
     app.use(batchesRouter(features));
     app.use(decisionsRouter(features));
+    app.use(tasksRouter(features));
   }
   app.use(httpErrorHandler());
   app.use(errorHandler(log));
