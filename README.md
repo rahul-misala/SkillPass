@@ -14,13 +14,14 @@ SkillPass decides who qualifies for a certificate, gets the certificate to the c
 | `@skillpass/shared`: JWT, Zod `validate`, outbox, relay, inbox consumer, topology, correlation logging, event catalogue | **Done** | Unit tests plus integration tests against real Postgres and RabbitMQ |
 | Append-only outbox (delete/truncate trigger) | **Done** | Migration `0001_outbox_append_only.sql` in every service |
 | Demo seed data (districts, centres, course, users, partner key, webhook endpoint) | **Done** | Idempotent seeds run at startup |
-| workflow: login, versioned rules, batches, CSV upload, eligibility, submit/resubmit, district → quality → state decisions, override, `batch.approved` | **Done** | Moments 1–3, NN-01/04/08/09/12. Rule v1 and a third Pune officer seeded. |
-| workflow: review tasks, delegation, SLA scheduler (moment 9) | **Done** | Only the assignee or their live delegate can decide; delegate votes count as the delegator's (A-06); reassign at 75%, escalate at deadline to the district senior, else the state office's stuck list, which the state office reassigns (it never votes). `FOR UPDATE SKIP LOCKED` scheduler. 44 workflow tests in all. |
-| workflow: corrections, full stuck-work view, consuming `certificate.*` / `notification.*` events | Not started | Until then workflow acks the `certificate.*`, `batch.issuance_completed` and `notification.*` events it is bound to as explicit no-ops, so its parking queue holds only real failures. The stuck-work view covers stuck tasks only. |
-| notification: WhatsApp → SMS fallback, receipts, signed partner webhooks | **Done** | Consumes `certificate.issued` and `partner.webhook.requested`; DB-scheduled retries (SKIP LOCKED + lease); late-receipt handling (A-12); HMAC webhooks with jittered backoff and 72h dead-letter. Integration tests against real Postgres, RabbitMQ and the mocks. State-office list/retry endpoints not built yet |
-| certificate: issuance, render worker, cancel, correction → replace, signed downloads, event feed | **Done** | `batch.approved` → one `PENDING` per `(batchId, candidateId)` with a random `SP-XXXX-XXXX-XX` number → render jobs via outbox on `certificate.render` (own retry tiers and parking) → PDF + QR to a deterministic key → `VALID` + `certificate.issued` (full state, `aggregateVersion`) → `batch.issuance_completed` once (row-level counter). Sweeper re-queues stale `PENDING`. State-office cancel (final, A-18); `correction.approved` → new `VALID` + old `REPLACED` in one transaction. HMAC download links (30 days, A-09), `GET /internal/events?afterSeq=`. NN-02/03/04 and the lifecycle are DB constraints and triggers; audit is append-only. 41 integration tests: moments 4, 5, 8; NN-02/03/04. |
-| verification: projection, cache, public page, partner bulk API, rate limits, lookup log → webhooks, rebuild | **Done** | `certificate.*` → `certificate_status` (highest `aggregateVersion` wins; trigger forbids a lower version and CANCELLED/REPLACED → VALID). Redis cache with versioned write-through (Lua compare-and-set) and 30 s TTL. Server-rendered `/verify/:number` and `/api/verify/:number` (A-14 fields only, per-IP limit). `POST /partner/v1/verify`: hashed keys, per-partner token buckets by requests and lookups plus a concurrency cap (A-15), separate pool, read `FOR SHARE` from Postgres with the lookup recorded in the same tx. Revoke/replace → `partner.webhook.requested` for each partner that checked it (A-16). `POST /admin/rebuild` replays certificate's feed. 40 integration tests: NN-05/07/10, moments 6, 7, 10, 11. Admin key issue/revoke (FR-26) not built yet: the seeded demo key is used. |
-| mocks: WhatsApp, SMS, partner portal stand-ins | **Done** | Idempotency keys (same key → same result); faults: `offline`, `failureRate`, `latencyMs`, `timeout`, `lateReceiptMs`; receipt callbacks; partner receiver verifies HMAC and dedupes by event id |
+| workflow: login, versioned rules, batches, CSV upload, eligibility, submit/resubmit, district → quality → state decisions, override, `batch.approved` | **Done** | Moments 1–3, NN-01/04/08/09/12. Rule v1 and a third Pune officer seeded. 47 workflow tests (8 unit, 39 against Postgres). |
+| workflow: review tasks, delegation, SLA scheduler (moment 9) | **Done** | Only the assignee or their live delegate can decide; delegate votes count as the delegator's (A-06); reassign at 75%, escalate at deadline to the district senior, else the state office's stuck list, which the state office reassigns (it never votes). `FOR UPDATE SKIP LOCKED` scheduler. Covered by `delegation-sla.test.ts` (10 of the 47). |
+| workflow: correction requests (FR-19 workflow side), full stuck-work view, consuming `certificate.*` / `notification.*` events | Not started | Until then workflow acks the `certificate.*`, `batch.issuance_completed` and `notification.*` events it is bound to as explicit no-ops, so its parking queue holds only real failures. The stuck-work view covers stuck tasks only. |
+| notification: WhatsApp → SMS fallback, receipts, signed partner webhooks | **Done** | Consumes `certificate.issued` and `partner.webhook.requested`; DB-scheduled retries (SKIP LOCKED + lease); late-receipt handling (A-12); HMAC webhooks with jittered backoff and 72h dead-letter. 28 tests (15 unit, 13 against real Postgres, RabbitMQ and the mocks). Not built: the signed download link in the message, circuit breakers, state-office list/retry endpoints. |
+| certificate: issuance, render worker, cancel, correction → replace, signed downloads, event feed | **Done** | `batch.approved` → one `PENDING` per `(batchId, candidateId)` with a random `SP-XXXX-XXXX-XX` number → render jobs via outbox on `certificate.render` (own retry tiers and parking) → PDF + QR to a deterministic key → `VALID` + `certificate.issued` (full state, `aggregateVersion`) → `batch.issuance_completed` once (row-level counter). Sweeper re-queues stale `PENDING`. State-office cancel (final, A-18); `correction.approved` → new `VALID` + old `REPLACED` in one transaction. HMAC download links (30 days, A-09), `GET /internal/events?afterSeq=`. NN-02/03/04 and the lifecycle are DB constraints and triggers; audit is append-only. 47 tests (5 unit, 42 integration): moments 4, 5, 8; NN-02/03/04. |
+| verification: projection, cache, public page, partner bulk API, rate limits, lookup log → webhooks, rebuild | **Done** | `certificate.*` → `certificate_status` (highest `aggregateVersion` wins; trigger forbids a lower version and CANCELLED/REPLACED → VALID). Redis cache with versioned write-through (Lua compare-and-set) and 30 s TTL. Server-rendered `/verify/:number` and `/api/verify/:number` (A-14 fields only, per-IP limit). `POST /partner/v1/verify`: hashed keys, per-partner token buckets by requests and lookups plus a concurrency cap (A-15), separate pool, read `FOR SHARE` from Postgres with the lookup recorded in the same tx. Revoke/replace → `partner.webhook.requested` for each partner that checked it (A-16). `POST /admin/rebuild` replays certificate's feed. 43 tests (3 unit, 40 integration): NN-05/07/10, moments 6, 7, 10, 11. Admin key issue/revoke (FR-26) not built yet: the seeded demo key is used. |
+| mocks: WhatsApp, SMS, partner portal stand-ins | **Done** | Idempotency keys (same key → same result); faults: `offline`, `failureRate`, `latencyMs`, `timeout`, `lateReceiptMs`; receipt callbacks; partner receiver verifies HMAC and dedupes by event id, but does not reject an old timestamp. 14 tests. |
+| E2E: moment 6 against the Compose stack | **Done** | `e2e/moment6.test.ts` (3 tests, `E2E=1 npm run test:e2e`): approve with RabbitMQ stopped → `batch.approved` waits unpublished → broker back → published once → 3 `VALID` certificates, visible in verification. |
 | web: plain functional SPA | **Done** (no SSE) | React Router pages at http://localhost:8080: login (demo accounts listed, JWT held in memory only), centre batches (create, CSV upload with 422 row/column errors, eligibility with reasons, submit), reviewer queue by deadline, batch view (candidates, rule version, revisions, decision history, approve / send back / reject with reason, state override), state office (rule versions, publish a new one, cancel a certificate by number), public verify with replaced-by link. Live updates by polling the open page every 3 s. API calls go through same-origin nginx paths `/api/{workflow,certificate,verification}/`, so no CORS. |
 
 ## Build scope for this submission
@@ -29,14 +30,14 @@ The full design is described below. For this submission some parts are simplifie
 
 ### Built
 
-- **workflow:** versioned course rules; batch upload with all-or-nothing validation and a row-level error report; eligibility pinned to a rule version; district (two-officer) → quality → state approval chain with send-back, reject and override-with-reason; delegation with time windows; SLA scheduler that reassigns and escalates; correction requests; append-only audit trail; login issuing **HS256 JWTs signed with a shared secret**.
+- **workflow:** versioned course rules; batch upload with all-or-nothing validation and a row-level error report; eligibility pinned to a rule version; district (two-officer) → quality → state approval chain with send-back, reject and override-with-reason; delegation with time windows; SLA scheduler that reassigns and escalates; append-only audit trail (correction requests are not built yet, see [11](#11-known-limitations)); login issuing **HS256 JWTs signed with a shared secret**.
 - **certificate:** idempotent issuance per `(batchId, candidateId)`; unique random numbers; PDF rendering with QR, stored on a **local Docker volume**; cancel; replace on correction; signed download links.
 - **notification:** WhatsApp → SMS fallback with provider idempotency keys and late-receipt handling; HMAC-signed partner webhooks with backoff and a parking queue.
 - **verification:** status projection; public verify page and QR; partner bulk API (up to 1,000 per request); Redis cache and per-key rate limiting; partner lookup log; projection rebuild.
   - The rebuild pulls certificate's `/internal/events` feed. That call is an **admin operation** started by an operator. It is **not on any request path**: no verify request, page or partner call ever reaches another service.
 - **Messaging:** RabbitMQ topic exchange, per-service quorum queues, retry and parking queues, transactional outbox and inbox in every service.
 - **Tracing:** a `correlationId` passed in HTTP and AMQP headers and written to every **pino** log line, so one ID follows a batch, certificate, message or event across services.
-- **Candidate access:** the **signed link** in the WhatsApp/SMS message is enough to download a PDF or request a correction.
+- **Candidate access:** the WhatsApp/SMS message carries the certificate number and the public verify link. Signed, expiring PDF download links exist (`GET /certificates/:id/download`), but are not yet put in the message (see [11](#11-known-limitations)).
 - **web:** plain React SPA. Live updates poll the open page every 3 s; SSE is planned (see [11](#11-known-limitations)).
 - **mocks:** WhatsApp, SMS and partner portal stand-ins with fault injection.
 - **Ops:** Docker Compose single-command start, demo data, and automated tests for the moments and non-negotiables.
@@ -49,6 +50,8 @@ The full design is described below. For this submission some parts are simplifie
 | OpenTelemetry collector + Jaeger traces | `correlationId` in pino logs | **Next step** |
 | RS256 JWTs + JWKS verified offline by each service | HS256 JWTs with one shared secret | **Next step** |
 | Candidate one-time code (OTP) by SMS on top of the signed link | Signed link only | **Next step** |
+| Circuit breakers on provider and partner calls (3.2) | Per-call timeouts, DB-scheduled retries with backoff, dead-letter | **Next step** |
+| Live updates over SSE (FR-27) | The SPA polls the open page every 3 s | **Next step** |
 
 ---
 
@@ -446,10 +449,10 @@ Each step ends with its tests green and is committed on its own. The order follo
 | 1 | **workflow:** login, versioned rules, batches and CSV upload, eligibility, submit and resubmit (revisions), district → quality → state decisions, override, `batch.approved` | Every certificate starts from `batch.approved`. This step holds the most non-negotiables (NN-01, 04, 08, 09, 12) and three of the moments (1, 2, 3), so it carries the most risk and goes first. | **Done** |
 | 2 | **certificate:** issuance per `(batchId, candidateId)`, random numbers, render queue, PDF + QR, `certificate.issued`, `batch.issuance_completed` | Consumes step 1's real events. NN-02, NN-03 and moment 5 live here. | **Done** (with step 5's cancel and replace) |
 | 3 | **verification:** projection, public page, partner bulk API, Redis cache, rate limits | This is the read path that must always work (NN-05, NN-10). It is built before notification so issued certificates can be checked as soon as they exist. | **Done** |
-| 4 | **notification + mocks:** WhatsApp → SMS fallback, receipts, signed partner webhooks, fault injection | Unreliable outbound I/O. It needs real `certificate.*` and `partner.webhook.requested` events, and mocks that fail on demand. | Planned |
-| 5 | Cancel, corrections (replace), delegation, SLA scheduler, stuck-work view | These are lifecycle changes layered on flows that already work end to end (moments 7, 8, 9). | Planned |
-| 6 | **web:** SPA screens per actor and live updates over SSE | The UI goes last so it is built against APIs that are already stable. Until then every flow can be driven with `curl` and tests. | Planned |
-| 7 | Projection rebuild, end-to-end fault drills, docs pass | These prove moments 6 and 11 on the finished system. | Planned |
+| 4 | **notification + mocks:** WhatsApp → SMS fallback, receipts, signed partner webhooks, fault injection | Unreliable outbound I/O. It needs real `certificate.*` and `partner.webhook.requested` events, and mocks that fail on demand. | **Done** (no circuit breakers; signed link not in the message) |
+| 5 | Cancel, corrections (replace), delegation, SLA scheduler, stuck-work view | These are lifecycle changes layered on flows that already work end to end (moments 7, 8, 9). | **Partly done:** cancel, replace on `correction.approved`, delegation and SLA scheduler are built; workflow's correction requests and the full stuck-work view are not |
+| 6 | **web:** SPA screens per actor and live updates over SSE | The UI goes last so it is built against APIs that are already stable. Until then every flow can be driven with `curl` and tests. | **Done** without SSE (polls every 3 s) |
+| 7 | Projection rebuild, end-to-end fault drills, docs pass | These prove moments 6 and 11 on the finished system. | **Partly done:** rebuild built and tested against a stub feed; moment 6 E2E automated; rebuild against the real feed and container-stop drills are manual |
 
 ## 5. Key technical decisions
 
@@ -487,8 +490,9 @@ docker compose ps                     # wait until every service shows "healthy"
 
 1. **Log in** with a demo account (password `demo1234`), for example `state@skillpass.demo`: `curl -X POST localhost:4001/auth/login -H 'content-type: application/json' -d '{"email":"state@skillpass.demo","password":"demo1234"}'`. All accounts are listed under [Demo accounts](#demo-accounts).
 2. **Run the tests:** `npm ci && npm run build -w @skillpass/shared && npm test`. For the integration suites, see [Run the tests](#run-the-tests).
-3. **Stop one service and watch the rest cope:** `docker compose stop workflow`. Verification, downloads and deliveries keep working, and approvals made before the stop are published when you `docker compose start workflow` (moment 6). WhatsApp or SMS outages are switched on through the mocks, see [Fault injection](#fault-injection).
-4. **Stop everything:** `docker compose down` (add `-v` to wipe the data).
+3. **Use the UI** at http://localhost:8080 (demo accounts are listed on the login page), or **run the scripted demo** on Windows: `powershell -ExecutionPolicy Bypass -File scripts/demo.ps1`. It drives the real stack over HTTP with `[OK]`/`[FAIL]` per step: a 75-row batch through approvals, issuance, WhatsApp failing then SMS, public and partner verify, a cancel with its signed partner webhook, workflow and certificate stopped while verification answers, and a projection rebuild. It takes about 12 minutes because it waits for the WhatsApp → SMS fallback (A-13). It reads the seeded course ID and delivery attempts from Postgres, and its moment 11 step truncates verification's projection on purpose. Sample upload file: `scripts/demo-batch.csv`.
+4. **Stop one service and watch the rest cope:** `docker compose stop workflow`. Verification, downloads and deliveries keep working, and approvals made before the stop are published when you `docker compose start workflow` (moment 6). WhatsApp or SMS outages are switched on through the mocks, see [Fault injection](#fault-injection).
+5. **Stop everything:** `docker compose down` (add `-v` to wipe the data).
 
 ### Prerequisites
 
@@ -525,7 +529,7 @@ All demo users have the password in `DEMO_USER_PASSWORD` (default `demo1234`).
 |---|---|---|
 | `centre.pune@skillpass.demo` | CENTRE | Pune Skills Centre |
 | `centre.nashik@skillpass.demo` | CENTRE | Nashik Training Institute |
-| `officer1.pune@skillpass.demo`, `officer2.pune@skillpass.demo` | DISTRICT_OFFICER | Pune |
+| `officer1.pune@skillpass.demo`, `officer2.pune@skillpass.demo`, `officer3.pune@skillpass.demo` | DISTRICT_OFFICER | Pune |
 | `officer1.nashik@skillpass.demo` | DISTRICT_OFFICER | Nashik |
 | `quality@skillpass.demo` | QUALITY | state-wide |
 | `state@skillpass.demo` | STATE_OFFICE | state-wide |
@@ -552,18 +556,26 @@ npm ci
 npm run build -w @skillpass/shared   # services import the built shared package
 npm test                             # unit tests in every workspace
 
-# Integration tests need Postgres and RabbitMQ from compose
-docker compose up -d postgres rabbitmq
-TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres \
-TEST_AMQP_URL=amqp://skillpass:skillpass@localhost:5672 \
-npm run test:integration
+# Integration tests need Postgres, RabbitMQ and Redis from compose
+docker compose up -d postgres rabbitmq redis
+export TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres
+export TEST_AMQP_URL=amqp://skillpass:skillpass@localhost:5672
+export TEST_REDIS_URL=redis://localhost:6379
+npm run test:integration                                   # shared messaging
+npm run test:integration -w @skillpass/certificate
+npm run test:integration -w @skillpass/notification
+npm run test:integration -w @skillpass/verification
+
+# End to end against the full stack (stops and starts the rabbitmq container; run it alone)
+docker compose up -d --build
+E2E=1 npm run test:e2e
 
 # workflow service tests: each test file creates and drops its own workflow_test_* database
 TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres \
 npm test -w @skillpass/workflow
 ```
 
-PowerShell: set the variables first with `$env:TEST_DATABASE_URL="postgres://postgres:postgres@localhost:5432/postgres"` and `$env:TEST_AMQP_URL="amqp://skillpass:skillpass@localhost:5672"`.
+PowerShell: set the variables first with `$env:TEST_DATABASE_URL="postgres://postgres:postgres@localhost:5432/postgres"`, `$env:TEST_AMQP_URL="amqp://skillpass:skillpass@localhost:5672"` and `$env:TEST_REDIS_URL="redis://localhost:6379"`.
 
 Integration tests create and drop their own databases (`skillpass_*_test*`) and use randomly named queues with no bindings, so they never touch the running services' data.
 
@@ -708,15 +720,34 @@ Concurrency tests fire requests with `Promise.all` against a real database. A mo
 | Moment 10, FR-23/24, A-15: 1,000 numbers → 1,000 results in order; over lookups, requests or concurrency → 429 + `Retry-After`; other keys and the public page unaffected; 1,001 → 400; revoked key → 401 | `verification/test/integration/partner.test.ts` | Service | **Exists** |
 | Moment 7, FR-25, A-16: revoke/replace → one `partner.webhook.requested` per partner that checked it; stale or repeated events send nothing; a revoke during an open partner lookup waits and still notifies | `verification/test/integration/webhooks.test.ts` | Service | **Exists** |
 | NN-10, Moment 6: upstreams down → page, JSON and partner API answer, zero outbound HTTP calls or fetches on the read path | `verification/test/integration/isolation.test.ts` | Service | **Exists** (compose drill: `docker compose stop workflow certificate`, then curl) |
-| Moment 4, A-12: WhatsApp offline → SMS fallback; late receipt after fallback recorded; never two sends on one channel | notification `delivery` | Messaging + mocks | Planned (step 4) |
-| NN-11: webhook signature verifies with the guide's code; tampered body or old timestamp fails; retried until partner returns | notification `webhook` | Service + mocks | Planned (step 4) |
+| Moment 4, A-12: WhatsApp fails → 3 attempts then exactly one SMS; duplicate event → one message; late receipt after fallback recorded or unsent SMS cancelled; provider timeout retried with the same idempotency key | `notification/test/integration/delivery.test.ts`, `notification/test/decide.test.ts` | Messaging + mocks | **Exists** |
+| NN-11: v1 = HMAC-SHA256 over `timestamp.body`; headers and body follow 8.2; mock receiver verifies and dedupes by event id, rejects a bad signature; partner offline 1 h then online → delivered once with a valid signature; dead-letter after 72 h | `notification/test/sign.test.ts`, `notification/test/integration/webhooks.test.ts`, `mocks/test/providers.test.ts` | Unit + Service + mocks | **Exists**, except an old timestamp being rejected (not tested; the mock does not check timestamp age) |
+| Moment 6 / NN-06: approve with RabbitMQ stopped → `batch.approved` unpublished, nothing issued, verification answers → broker back → published once → 3 `VALID` certificates, visible in verification | `e2e/moment6.test.ts` | E2E | **Exists** |
 | Moment 8, FR-18, A-18: cancel → `certificate.revoked`, final, 8 concurrent cancels → one 200; NN-01 actor from the token only; correction → new `VALID` + old `REPLACED` → new in one transaction, both events, audit kept; idempotent by `correctionId`; PDF failure leaves the old one `VALID` | `certificate/test/integration/lifecycle.test.ts` | Service | **Exists** |
 | Moment 9, NN-01, A-04/05/06: only assignee or live delegate decides; revoked or expired delegation → 403; delegate + delegator never two votes; least-loaded assignment; SLA reassign at 75%, escalate at the deadline to senior, else state stuck list; locked tasks skipped by a second scheduler | `workflow/test/delegation-sla.test.ts` (4 s SLAs from config; the SKIP LOCKED test fails if SKIP LOCKED is removed) | Service | **Exists** |
 | Moment 11 / FR-29: snapshot every answer, lose/corrupt the projection and cache, replay the paged feed (duplicates, stale versions, non-certificate events) → identical answers; no webhooks re-sent; one run at a time; feed failure → FAILED | `verification/test/integration/rebuild.test.ts` (stub of certificate's feed) | Service | **Exists**; E2E against the real feed planned |
 
+The full map of all 11 moments and NN-01..NN-12 to test files and test names, with gaps marked, is in [docs/TEST-PLAN.md](docs/TEST-PLAN.md).
+
 ### Running
 
-See [Run the tests](#run-the-tests). `npm test` runs unit tests and needs nothing else; workflow's service tests are skipped unless `TEST_DATABASE_URL` is set. `npm run test:integration` needs Postgres and RabbitMQ from compose.
+See [Run the tests](#run-the-tests). `npm test` needs nothing else; workflow's service tests are skipped unless `TEST_DATABASE_URL` is set, and the other integration suites skip without their `TEST_*` variables.
+
+### Latest run
+
+Against a freshly built Compose stack (`docker compose down -v`, then `up -d --build`). `npm run typecheck` is clean in every workspace. All tests pass.
+
+| Package | Unit | Integration (real Postgres / RabbitMQ / Redis) | Total |
+|---|---|---|---|
+| `@skillpass/shared` | 68 | 3 | 71 |
+| workflow | 8 | 39 | 47 |
+| certificate | 5 | 42 | 47 |
+| notification | 15 | 13 | 28 |
+| verification | 3 | 40 | 43 |
+| mocks | 14 | n/a | 14 |
+| **All** | **113** | **137** | **250** |
+
+Plus 3 E2E tests in `e2e/moment6.test.ts`, run separately with `E2E=1 npm run test:e2e`.
 
 ## 10. AI usage
 
@@ -729,10 +760,11 @@ The first concurrency test for Moment 3 passed even with the row lock removed, b
 
 **By design for this submission** (see "Designed, not built yet"):
 
-- PDFs are on a local Docker volume, so the certificate service cannot run more than one replica until object storage (S3/MinIO) replaces it.
+- **No MinIO / S3:** PDFs are on a local Docker volume, so the certificate service cannot run more than one replica until object storage replaces it.
 - HS256 with one shared secret: any service holding `JWT_SECRET` could mint tokens. RS256 + JWKS is the next step.
-- Candidates are authenticated by the signed link alone. Anyone who gets hold of the link can download the PDF or request a correction until it expires. An SMS one-time code is the next step.
-- Tracing is a correlation ID in logs, with no timing spans.
+- **No candidate OTP:** candidates are authenticated by the signed link alone. Anyone who gets hold of the link can download the PDF until it expires. An SMS one-time code is the next step.
+- **No OpenTelemetry / Jaeger:** tracing is a correlation ID in pino logs, with no timing spans.
+- **No circuit breakers:** notification protects itself with per-call timeouts, DB-scheduled retries with backoff and dead-lettering, but does not trip a breaker on a provider or partner that keeps failing, so it keeps trying at the backoff rate.
 
 **Current behaviour to be aware of**
 
@@ -747,8 +779,8 @@ The first concurrency test for Moment 3 passed even with the row lock removed, b
 - The verification cache can serve a stale status for up to 30 seconds if an invalidation is lost; normal propagation is seconds (A-19).
 - **Rebuild NOT_FOUND window:** a rebuild truncates the projection and then replays page by page, so until the replay reaches a number, a lookup that misses the Redis cache answers `NOT_FOUND` (it never answers VALID for a cancelled certificate). This fits moment 11, where the data is already lost; a shadow table swapped in at the end would remove the window.
 - **Course shows the course ID:** `certificate.*` events carry `courseId` only, so the verify page and API show the ID in the `course` field (A-14 asks for the course). Adding an optional `courseName` to `batch.approved` and the certificate state, without breaking either, is the follow-up.
-- Partner API keys cannot yet be issued, rotated or revoked through the API (FR-26 is planned); the seeded demo key is used.
-- Partner and per-IP limits are per instance while Redis is unreachable or slower than 500 ms (in-memory fallback), so a caller can briefly get more than its global budget.
+- **No admin key issue/revoke:** partner API keys cannot yet be issued, rotated or revoked through the API (FR-26 is planned); the seeded demo key is used.
+- **Rate-limiter in-memory fallback:** partner and per-IP limits are per instance while Redis is unreachable or slower than 500 ms, so a caller can briefly get more than its global budget.
 - Outbox and inbox tables grow without limit. The outbox is kept on purpose as the event log; inbox rows older than the longest retry window could be pruned, but no pruning job exists yet.
 - Migrations run at service startup. With several replicas they should run as a separate job (see [DEPLOYMENT.md](DEPLOYMENT.md#10-releases-and-operations)).
 - Fault-injection settings in the mocks are held in memory and reset on restart.
@@ -759,8 +791,12 @@ The first concurrency test for Moment 3 passed even with the row lock removed, b
 - **web cancel by number:** cancel takes the certificate ID and no API looks a certificate up by number, so the state office page resolves the number by scanning certificate's event feed. Fine for the demo; a lookup endpoint is the follow-up.
 - **Verification per-IP limit behind the web proxy:** verification does not trust `X-Forwarded-For` (`TRUST_PROXY` unset), so every browser using the SPA shares nginx's IP and one per-IP bucket (120/min).
 - workflow does not show issuance or delivery progress yet. It receives `certificate.issued`, `certificate.issuance_failed`, `batch.issuance_completed`, `notification.delivered` and `notification.failed`, but acks them as no-ops (logged as "not used by workflow yet"), so a batch's view stops at `APPROVED`. Issuance state lives in certificate and delivery state in notification.
-- Corrections and the rest of the stuck-work view (stuck issuance, failed deliveries and webhooks, parked messages) arrive in step 5; until then FR-16 is only partly met. For FR-19, certificate already applies `correction.approved` (replace in one transaction), but workflow does not yet take correction requests, so today only tests produce that event.
-- The signed download link is not yet in the WhatsApp/SMS message: notification sends the number and the public verify link. The state office can mint a 30-day link with `POST /certificates/:id/download-link`.
-- If a candidate already holds a `VALID` certificate for the course from another batch, NN-02 stops the second one: it stays `PENDING` with `certificate.issuance_failed`, and that batch never emits `batch.issuance_completed`. It needs the stuck-work view to resolve.
-- Courses appear on the PDF by ID: `batch.approved` carries `courseId`, not the course name.
+- **No correction requests in workflow (API or UI):** for FR-19, certificate already applies `correction.approved` (new `VALID` + old `REPLACED` in one transaction), but workflow has no endpoint or screen to request or approve a correction, so today only tests produce that event.
+- The rest of the stuck-work view (stuck issuance, failed deliveries and webhooks, parked messages) is not built, so FR-16 is only partly met.
+- **Signed download link not in messages:** notification sends the number and the public verify link. The state office can mint a 30-day link with `POST /certificates/:id/download-link`.
+- **A candidate already certified in another batch stalls that batch:** NN-02 stops the second certificate for the same candidate and course. It stays `PENDING` with `certificate.issuance_failed`, and that batch never emits `batch.issuance_completed`. It needs the stuck-work view to resolve.
+- The PDF also shows the course by ID, for the same reason as the verify page above.
+- **Mock partner receiver accepts any timestamp:** it verifies the HMAC and dedupes by event id, but does not reject a request whose `X-SkillPass-Timestamp` is too old or in the future, so replay protection (README 8.2's tolerance check) is not exercised by a test.
+- **Integration-test migration copy:** `packages/shared/test/integration/migrations/` is a hand copy of the outbox/inbox migrations every service ships (`0000_init.sql`, `0001_outbox_append_only.sql`). If a service's outbox migration changes, the copy must be updated by hand or the shared messaging tests run against a stale schema.
+- **`npm test` on Windows also runs integration files** for shared, certificate and notification: their `--exclude 'test/integration/**'` glob does not apply under `cmd`. Without the `TEST_*` variables those files skip, so nothing fails, but the counts differ from the [latest run](#latest-run) table. verification's script uses `"**/integration/**"`, which works.
 - A `pdf-data` volume created before this change is owned by root and the certificate container cannot write to it; recreate it with `docker compose down -v`.
