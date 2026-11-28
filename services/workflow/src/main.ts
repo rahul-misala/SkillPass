@@ -12,6 +12,7 @@ import {
 } from "@skillpass/shared";
 import { buildApp } from "./app.js";
 import { loadEnv } from "./config.js";
+import { buildHandlers } from "./handlers.js";
 import { seed } from "./seed.js";
 import { startSlaScheduler } from "./tasks/sla.js";
 
@@ -35,8 +36,8 @@ const relay = startOutboxRelay({ db: dbh.db, broker, log });
 const sla = { DISTRICT: env.SLA_DISTRICT_SECONDS, QUALITY: env.SLA_QUALITY_SECONDS, STATE: env.SLA_STATE_SECONDS };
 const scheduler = startSlaScheduler(dbh.db, log, env.SLA_POLL_MS);
 
-// Feature handlers register here. Unhandled event types are parked, never dropped.
-const handlers: HandlerMap = {};
+// Bound events workflow does not use yet are acked (src/handlers.ts); anything else is parked, never dropped.
+const handlers: HandlerMap = buildHandlers();
 const consumer = startConsumer({ db: dbh.db, broker, topology, handlers, log });
 
 const app = buildApp({
