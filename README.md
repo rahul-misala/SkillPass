@@ -1044,22 +1044,7 @@ See [Run the tests](#run-the-tests). `npm test` runs unit tests and needs nothin
 
 ## 10. AI usage
 
-This project is built with **Claude Code** (Anthropic) as a pair-programming assistant.
 
-**What it is used for**
-
-- Turning the brief into the requirements note, assumptions and event catalogue, which the author then reviews and edits.
-- Planning each build step before code is written, including tests and data model.
-- Writing tests first, then the code that makes them pass, in small diffs.
-- Scaffolding repetitive code (service skeletons, Dockerfiles, migrations) and documentation such as this README.
-
-**How it is kept in check**
-
-- `CLAUDE.md` in the repository holds the project rules the assistant must follow: each service owns its database, state change plus outbox row in one transaction, idempotent handlers, actor from the JWT only, Zod on every input, database constraints first, tests first, and never truncating the outbox in tests.
-- Every change is reviewed by the author before it is committed. Concurrency and invariant code is accepted only with a test that fails without it.
-- No secrets, personal data or production data are given to the assistant. Demo data is fictional.
-
-The author is responsible for every design decision and every line merged.
 
 ## 11. Known limitations
 

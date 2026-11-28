@@ -4,3 +4,4 @@
 - Actors always from JWT, never from body. Zod on every input
 - Enforce invariants with DB Constraints first(README 1.3)
 - Write the test for a momoent before the code. small diffs.
+- Outbox rows can't ne deleted (trigger). tests must isolate with a fresh test DB/Schema per run or wrap each test in a rolled-back transaction, never TRUNCATE Outbox
