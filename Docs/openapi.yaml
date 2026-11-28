@@ -1,0 +1,945 @@
+openapi: 3.1.0
+info:
+  title: SkillPass
+  version: 0.2.0
+  description: |
+    HTTP contract of the SkillPass services, the domain event catalogue they exchange over RabbitMQ,
+    and the signed webhook sent to partner portals.
+
+    Every path's summary starts with the service that serves it. `x-status` says how far it is:
+    `built` (implemented and tested), `in-progress` (being built now; shape may still change) or
+    `planned`. The README progress table is the source of truth.
+
+    Errors are `application/problem+json`. Every response carries `x-correlation-id`; send your own
+    to tie a request to its logs and events (FR-30).
+
+    Authentication:
+    - Staff (`CENTRE`, `DISTRICT_OFFICER`, `QUALITY`, `STATE_OFFICE`): `Authorization: Bearer <jwt>` from
+      `POST /auth/login`. Actor, role, centre and district come from the token only, never the body (NN-01).
+    - Partners: `X-Api-Key`. Keys are stored as SHA-256 hashes and can be revoked.
+    - Candidates: an HMAC-signed, expiring link (`exp` + `sig` query parameters), scoped to one certificate.
+    - Providers (WhatsApp/SMS receipts): `X-Provider-Token`.
+    - Public: no authentication on `/verify/*` and `/api/verify/*`.
+servers:
+  - { url: http://localhost:4001, description: workflow }
+  - { url: http://localhost:4002, description: certificate }
+  - { url: http://localhost:4003, description: notification }
+  - { url: http://localhost:4004, description: verification }
+
+tags:
+  - { name: workflow }
+  - { name: certificate }
+  - { name: notification }
+  - { name: verification }
+
+components:
+  securitySchemes:
+    bearerAuth: { type: http, scheme: bearer, bearerFormat: JWT }
+    partnerKey: { type: apiKey, in: header, name: X-Api-Key }
+    providerToken: { type: apiKey, in: header, name: X-Provider-Token }
+    signedLinkSig:
+      type: apiKey
+      in: query
+      name: sig
+      description: base64url HMAC-SHA256 over `download.v1.<certificateId>.<exp>`, verified in constant time; `exp` is unix seconds.
+
+  parameters:
+    CertificateId: { name: certificateId, in: path, required: true, schema: { type: string, format: uuid } }
+    CertificateNumber:
+      name: number
+      in: path
+      required: true
+      schema: { type: string, maxLength: 64, examples: [SP-7Q4K-93XD-2M] }
+
+  headers:
+    RetryAfter: { description: Seconds to wait before retrying, schema: { type: integer, minimum: 1 } }
+
+  responses:
+    Problem: { description: Error, content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } } }
+    TooMany:
+      description: Over the limit
+      headers: { Retry-After: { $ref: '#/components/headers/RetryAfter' } }
+      content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } }
+
+  schemas:
+    Problem:
+      type: object
+      required: [status, title]
+      properties:
+        status: { type: integer }
+        title: { type: string }
+        errors:
+          type: array
+          items: { type: object, properties: { path: { type: string }, message: { type: string } } }
+    UploadErrors:
+      type: object
+      required: [status, title, errors]
+      properties:
+        status: { const: 422 }
+        title: { const: upload rejected }
+        errors:
+          type: array
+          items:
+            type: object
+            required: [row, column, message]
+            properties:
+              row: { type: integer, description: Spreadsheet row number; the header is row 1 }
+              column: { type: string }
+              message: { type: string }
+    RuleDefinition:
+      type: object
+      required: [minAttendancePct, minTheoryMarks]
+      properties:
+        minAttendancePct: { type: number, minimum: 0, maximum: 100 }
+        minTheoryMarks: { type: number, minimum: 0, maximum: 100 }
+        practical:
+          type: object
+          required: [minMarks]
+          properties: { minMarks: { type: number, minimum: 0, maximum: 100 } }
+    RuleVersion:
+      type: object
+      properties:
+        courseId: { type: string, format: uuid }
+        version: { type: integer }
+        definition: { $ref: '#/components/schemas/RuleDefinition' }
+        authorId: { type: string }
+        reason: { type: string }
+        createdAt: { type: string, format: date-time }
+    Stage:
+      type: string
+      enum: [DRAFT, SUBMITTED, DISTRICT_REVIEW, QUALITY_REVIEW, STATE_REVIEW, APPROVED, RETURNED, REJECTED]
+    Batch:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        centreId: { type: string }
+        districtId: { type: string }
+        courseId: { type: string }
+        stage: { $ref: '#/components/schemas/Stage' }
+        currentRevision: { type: integer }
+        version: { type: integer }
+        stageDueAt: { type: [string, 'null'], format: date-time }
+    Eligibility:
+      type: object
+      properties:
+        candidateId: { type: string }
+        ruleVersion: { type: integer }
+        eligible: { type: boolean }
+        reasons: { type: array, items: { type: string }, examples: [["attendance 68% < 75%"]] }
+        override: { type: [object, 'null'], properties: { actorId: { type: string }, reason: { type: string } } }
+    Decision:
+      type: object
+      required: [decision]
+      properties:
+        decision: { enum: [APPROVE, RETURN, REJECT] }
+        reason: { type: string, minLength: 1, description: Required for RETURN and REJECT }
+    VerifyResult:
+      type: object
+      description: A-14 minimal fields, built from an allow-list. Phone, date of birth, marks and IDs are never returned.
+      required: [number, status]
+      properties:
+        number: { type: string }
+        status: { enum: [VALID, CANCELLED, REPLACED, NOT_FOUND] }
+        holderName: { type: string }
+        course: { type: string, description: Course ID for now (events carry courseId only) }
+        centre: { type: string }
+        issuedAt: { type: string, format: date }
+        replacedBy: { type: string, description: Present when status is REPLACED }
+    CertificateStatus: { enum: [PENDING, VALID, CANCELLED, REPLACED] }
+    CancelResult:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        number: { type: string }
+        status: { const: CANCELLED }
+        aggregateVersion: { type: integer }
+
+    # ---- Event catalogue (README 3.4). Routing key = event type on topic exchange `skillpass.events`. ----
+    Actor:
+      type: object
+      required: [id, role]
+      properties:
+        id: { type: string }
+        role: { enum: [CENTRE, DISTRICT_OFFICER, QUALITY, STATE_OFFICE, SYSTEM] }
+        onBehalfOf: { type: string, description: Set when a delegate acts for an officer }
+    EventEnvelope:
+      type: object
+      description: |
+        Every event, on the broker and in `/internal/events`. Delivery is at least once; consumers dedupe on
+        `eventId` in an inbox table in the same transaction as the side effect. Projections apply an event only
+        when `aggregateVersion` is higher than what they hold. Additive changes only within one `schemaVersion`.
+      required: [eventId, type, schemaVersion, aggregateType, aggregateId, aggregateVersion, occurredAt, correlationId, causationId, payload]
+      properties:
+        eventId: { type: string, format: uuid }
+        type: { type: string, pattern: '^[a-z_]+(\.[a-z_]+)+$', examples: [certificate.revoked] }
+        schemaVersion: { type: integer, minimum: 1 }
+        aggregateType: { type: string, examples: [certificate] }
+        aggregateId: { type: string }
+        aggregateVersion: { type: integer, minimum: 0 }
+        occurredAt: { type: string, format: date-time }
+        correlationId: { type: string }
+        causationId: { type: [string, 'null'] }
+        traceparent: { type: string }
+        actor: { $ref: '#/components/schemas/Actor' }
+        payload: { description: One of the `Event.*` payload schemas, selected by `type` }
+    EventDecision:
+      type: object
+      required: [officerId, stage, decision, decidedAt]
+      properties:
+        officerId: { type: string }
+        stage: { enum: [DISTRICT, QUALITY, STATE] }
+        decision: { enum: [APPROVE, RETURN, REJECT] }
+        reason: { type: string }
+        decidedAt: { type: string, format: date-time }
+        onBehalfOf: { type: string }
+    CertificateState:
+      type: object
+      description: Full current state carried by every certificate.* lifecycle event.
+      required: [certificateId, number, candidateId, courseId, batchId, holderName, centreName, issuedAt, status, pdfKey, contact]
+      properties:
+        certificateId: { type: string, format: uuid }
+        number: { type: string }
+        candidateId: { type: string }
+        courseId: { type: string }
+        batchId: { type: string }
+        holderName: { type: string }
+        centreName: { type: string }
+        issuedAt: { type: string, format: date-time }
+        status: { $ref: '#/components/schemas/CertificateStatus' }
+        replacesNumber: { type: string }
+        pdfKey: { type: string, examples: [certificates/0198…​.pdf] }
+        contact: { type: object, required: [phone], properties: { phone: { type: string } }, description: Read by notification only }
+    Event.rule.version_published:
+      type: object
+      required: [courseId, version, definition, reason, actor]
+      properties:
+        courseId: { type: string }
+        version: { type: integer }
+        definition: { $ref: '#/components/schemas/RuleDefinition' }
+        reason: { type: string }
+        actor: { $ref: '#/components/schemas/Actor' }
+    Event.batch.submitted:
+      type: object
+      required: [batchId, revision, centreId, districtId, courseId, ruleVersion, candidateCount, eligibleCount]
+      properties:
+        batchId: { type: string }
+        revision: { type: integer }
+        centreId: { type: string }
+        districtId: { type: string }
+        courseId: { type: string }
+        ruleVersion: { type: integer }
+        candidateCount: { type: integer }
+        eligibleCount: { type: integer }
+    Event.batch.stage_changed:
+      type: object
+      required: [batchId, revision, fromStage, toStage, decisions]
+      properties:
+        batchId: { type: string }
+        revision: { type: integer }
+        fromStage: { enum: [DISTRICT, QUALITY, STATE] }
+        toStage: { enum: [DISTRICT, QUALITY, STATE] }
+        decisions: { type: array, items: { $ref: '#/components/schemas/EventDecision' } }
+    Event.batch.returned:
+      type: object
+      required: [batchId, revision, stage, reason, actor]
+      properties:
+        batchId: { type: string }
+        revision: { type: integer }
+        stage: { enum: [DISTRICT, QUALITY, STATE] }
+        reason: { type: string }
+        actor: { $ref: '#/components/schemas/Actor' }
+    Event.batch.rejected:
+      type: object
+      required: [batchId, revision, stage, reason, actors]
+      properties:
+        batchId: { type: string }
+        revision: { type: integer }
+        stage: { enum: [DISTRICT, QUALITY, STATE] }
+        reason: { type: string }
+        actors: { type: array, minItems: 1, items: { $ref: '#/components/schemas/Actor' } }
+    Event.batch.approved:
+      type: object
+      required: [batchId, revision, courseId, ruleVersion, centreId, candidates, approvalChain]
+      properties:
+        batchId: { type: string }
+        revision: { type: integer }
+        courseId: { type: string }
+        ruleVersion: { type: integer }
+        centreId: { type: string }
+        centreName: { type: string, description: Additive; consumers fall back to centreId }
+        candidates:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required: [candidateId, name, dob, phone, result]
+            properties:
+              candidateId: { type: string }
+              name: { type: string }
+              dob: { type: string, format: date }
+              phone: { type: string }
+              result: { type: object, description: Marks, eligible flag, reasons and ruleVersion }
+              override:
+                type: object
+                required: [actor, reason]
+                properties: { actor: { $ref: '#/components/schemas/Actor' }, reason: { type: string } }
+        approvalChain: { type: array, minItems: 1, items: { $ref: '#/components/schemas/EventDecision' } }
+    Event.task.assigned:
+      type: object
+      required: [taskId, batchId, stage, assigneeId, dueAt]
+      properties:
+        taskId: { type: string }
+        batchId: { type: string }
+        stage: { enum: [DISTRICT, QUALITY, STATE] }
+        assigneeId: { type: string }
+        dueAt: { type: string, format: date-time }
+    Event.task.reassigned:
+      type: object
+      required: [taskId, fromId, toId, cause]
+      properties:
+        taskId: { type: string }
+        fromId: { type: string }
+        toId: { type: string }
+        cause: { enum: [DELEGATION, SLA, MANUAL] }
+    Event.task.escalated:
+      type: object
+      required: [taskId, batchId, escalatedTo, overdueBy]
+      properties:
+        taskId: { type: string }
+        batchId: { type: string }
+        escalatedTo: { type: string }
+        overdueBy: { type: integer, description: Seconds }
+    Event.delegation:
+      type: object
+      description: Payload of delegation.started and delegation.ended
+      required: [delegationId, fromOfficerId, toOfficerId, validFrom, validTo]
+      properties:
+        delegationId: { type: string }
+        fromOfficerId: { type: string }
+        toOfficerId: { type: string }
+        validFrom: { type: string, format: date-time }
+        validTo: { type: string, format: date-time }
+    Event.correction.requested:
+      type: object
+      required: [correctionId, certificateId, fieldsChanged]
+      properties:
+        correctionId: { type: string }
+        certificateId: { type: string }
+        fieldsChanged: { type: object }
+        note: { type: string }
+    Event.correction.approved:
+      type: object
+      required: [correctionId, certificateId, newDetails, actor, reason]
+      properties:
+        correctionId: { type: string }
+        certificateId: { type: string }
+        newDetails:
+          type: object
+          additionalProperties: false
+          description: A-10 holder details only; certificate rejects any other field
+          properties: { name: { type: string }, dob: { type: string, format: date } }
+        actor: { $ref: '#/components/schemas/Actor' }
+        reason: { type: string }
+    Event.correction.rejected:
+      type: object
+      required: [correctionId, certificateId, reason, actor]
+      properties:
+        correctionId: { type: string }
+        certificateId: { type: string }
+        reason: { type: string }
+        actor: { $ref: '#/components/schemas/Actor' }
+    Event.certificate.issued: { $ref: '#/components/schemas/CertificateState' }
+    Event.certificate.revoked:
+      allOf:
+        - { $ref: '#/components/schemas/CertificateState' }
+        - type: object
+          required: [reason, actor, revokedAt]
+          properties:
+            reason: { type: string }
+            actor: { $ref: '#/components/schemas/Actor' }
+            revokedAt: { type: string, format: date-time }
+    Event.certificate.replaced:
+      allOf:
+        - { $ref: '#/components/schemas/CertificateState' }
+        - type: object
+          required: [replacedByNumber]
+          properties: { replacedByNumber: { type: string } }
+    Event.certificate.issuance_failed:
+      type: object
+      required: [certificateId, batchId, candidateId, error, attempts]
+      properties:
+        certificateId: { type: string }
+        batchId: { type: string }
+        candidateId: { type: string }
+        error: { type: string }
+        attempts: { type: integer }
+    Event.batch.issuance_completed:
+      type: object
+      required: [batchId, revision, issuedCount]
+      properties:
+        batchId: { type: string }
+        revision: { type: integer }
+        issuedCount: { type: integer }
+    Event.partner.webhook.requested:
+      type: object
+      required: [partnerId, certificateNumber, newStatus, sourceEventId]
+      properties:
+        partnerId: { type: string }
+        certificateNumber: { type: string }
+        newStatus: { $ref: '#/components/schemas/CertificateStatus' }
+        replacedByNumber: { type: string }
+        sourceEventId: { type: string, format: uuid }
+    Event.notification.delivered:
+      type: object
+      required: [certificateId, channel, providerMessageId, deliveredAt, attempts]
+      properties:
+        certificateId: { type: string }
+        channel: { enum: [WHATSAPP, SMS] }
+        providerMessageId: { type: string }
+        deliveredAt: { type: string, format: date-time }
+        attempts: { type: integer }
+    Event.notification.channel_failed:
+      type: object
+      required: [certificateId, channel, lastError, attempts]
+      properties:
+        certificateId: { type: string }
+        channel: { enum: [WHATSAPP, SMS] }
+        lastError: { type: string }
+        attempts: { type: integer }
+    Event.notification.failed:
+      type: object
+      required: [certificateId, attempts]
+      properties:
+        certificateId: { type: string }
+        attempts:
+          type: array
+          minItems: 1
+          items: { type: object, properties: { channel: { enum: [WHATSAPP, SMS] }, error: { type: string }, at: { type: string, format: date-time } } }
+    Event.webhook.delivered:
+      type: object
+      required: [partnerId, webhookId, attempts]
+      properties: { partnerId: { type: string }, webhookId: { type: string }, attempts: { type: integer } }
+    Event.webhook.dead_lettered:
+      type: object
+      required: [partnerId, webhookId, lastError]
+      properties: { partnerId: { type: string }, webhookId: { type: string }, lastError: { type: string } }
+    WorkItem.certificate.render_requested:
+      type: object
+      description: Internal work item on queue `certificate.render` (default exchange). Not a domain event; never in `/internal/events`.
+      required: [certificateId]
+      properties: { certificateId: { type: string, format: uuid } }
+
+    PartnerWebhook:
+      type: object
+      required: [eventId, type, occurredAt, data]
+      properties:
+        eventId: { type: string, format: uuid, description: Same value as X-SkillPass-Event-Id; identical on every retry }
+        type: { enum: [certificate.revoked, certificate.replaced] }
+        occurredAt: { type: string, format: date-time }
+        data:
+          type: object
+          required: [certificateNumber, status]
+          properties:
+            certificateNumber: { type: string }
+            status: { enum: [CANCELLED, REPLACED] }
+            replacedByNumber: { type: string, description: Present when status is REPLACED }
+
+x-event-catalogue:
+  description: |
+    Producer, consumers and idempotency key per event (README 3.4). Payload schema: `#/components/schemas/Event.<type>`.
+    Each service's outbox is kept forever as its event log; certificate serves its log at `GET /internal/events`.
+  events:
+    - { type: rule.version_published, producer: workflow, consumers: [web], key: "(courseId, version)" }
+    - { type: batch.submitted, producer: workflow, consumers: [web], key: "(batchId, revision)" }
+    - { type: batch.stage_changed, producer: workflow, consumers: [web], key: aggregateVersion }
+    - { type: batch.returned, producer: workflow, consumers: [web], key: aggregateVersion }
+    - { type: batch.rejected, producer: workflow, consumers: [web], key: aggregateVersion }
+    - { type: batch.approved, producer: workflow, consumers: [certificate, web], key: "(batchId, revision); issued once per (batchId, candidateId)" }
+    - { type: task.assigned, producer: workflow, consumers: [web], key: "taskId + aggregateVersion" }
+    - { type: task.reassigned, producer: workflow, consumers: [web], key: "taskId + aggregateVersion" }
+    - { type: task.escalated, producer: workflow, consumers: [web, notification], key: "taskId + aggregateVersion" }
+    - { type: delegation.started, producer: workflow, consumers: [web], key: "delegationId + aggregateVersion", schema: Event.delegation }
+    - { type: delegation.ended, producer: workflow, consumers: [web], key: "delegationId + aggregateVersion", schema: Event.delegation }
+    - { type: correction.requested, producer: workflow, consumers: [web], key: correctionId, x-status: planned }
+    - { type: correction.approved, producer: workflow, consumers: [certificate, web], key: correctionId, x-status: "consumer built, producer planned" }
+    - { type: correction.rejected, producer: workflow, consumers: [notification, web], key: correctionId, x-status: planned }
+    - { type: certificate.issued, producer: certificate, consumers: [verification, notification, web, workflow], key: "aggregateVersion (verification keeps the highest)" }
+    - { type: certificate.revoked, producer: certificate, consumers: [verification, web], key: aggregateVersion }
+    - { type: certificate.replaced, producer: certificate, consumers: [verification, web], key: "aggregateVersion; same transaction as the replacement's certificate.issued" }
+    - { type: certificate.issuance_failed, producer: certificate, consumers: [workflow, web], key: "(batchId, candidateId)" }
+    - { type: batch.issuance_completed, producer: certificate, consumers: [workflow, web], key: "(batchId, revision); emitted once by a row-level counter" }
+    - { type: partner.webhook.requested, producer: verification, consumers: [notification], key: "(partnerId, sourceEventId)", x-status: in-progress }
+    - { type: partner.key_revoked, producer: verification, consumers: [notification, web], key: keyId, x-status: planned }
+    - { type: notification.delivered, producer: notification, consumers: [web, workflow], key: "(certificateId, channel)" }
+    - { type: notification.channel_failed, producer: notification, consumers: [web], key: "(certificateId, channel)" }
+    - { type: notification.failed, producer: notification, consumers: [web, workflow], key: certificateId }
+    - { type: webhook.delivered, producer: notification, consumers: [web], key: webhookId }
+    - { type: webhook.dead_lettered, producer: notification, consumers: [web], key: webhookId }
+  workQueues:
+    - { queue: certificate.render, item: WorkItem.certificate.render_requested, retry: "certificate.render.retry.{5s,30s,5m} then certificate.render.parking" }
+
+webhooks:
+  partnerCertificateStatus:
+    post:
+      summary: "[notification] Sent to a partner when a certificate it has verified is cancelled or replaced"
+      x-status: built
+      description: |
+        NN-11 / FR-25. Sent only to partners that checked that certificate (A-16).
+
+        **Verifying the signature**
+        1. Read the raw request body as bytes, before any JSON parsing or re-serialising.
+        2. Build the signed string `<X-SkillPass-Timestamp>.<raw body>`.
+        3. Compute HMAC-SHA256 with your webhook secret and hex-encode it (lowercase).
+        4. Compare with each `v1=` value in `X-SkillPass-Signature` using a constant-time comparison.
+        5. Reject if the timestamp is more than 5 minutes from your clock (replay protection).
+        6. If you already processed this `X-SkillPass-Event-Id`, skip it but still return 2xx.
+
+        ```js
+        import { createHmac, timingSafeEqual } from "node:crypto";
+        export function verifySkillPassWebhook(rawBody, headers, secret, toleranceSec = 300) {
+          const ts = headers["x-skillpass-timestamp"];
+          const sigHeader = headers["x-skillpass-signature"] ?? "";
+          if (!ts || Math.abs(Date.now() / 1000 - Number(ts)) > toleranceSec) return false;
+          const expected = createHmac("sha256", secret).update(`${ts}.`).update(rawBody).digest();
+          return sigHeader.split(",").some((part) => {
+            const [scheme, hex] = part.trim().split("=");
+            if (scheme !== "v1" || !hex) return false;
+            const got = Buffer.from(hex, "hex");
+            return got.length === expected.length && timingSafeEqual(got, expected);
+          });
+        }
+        ```
+
+        **Delivery**
+        - Any 2xx within 10 seconds counts as delivered; anything else, a timeout or a connection error is retried.
+        - Exponential backoff with equal jitter: 30 s base, doubling, capped at 60 minutes between attempts,
+          for up to 72 hours (A-17); then the webhook is dead-lettered (`webhook.dead_lettered`).
+        - The body is built once and stored, so every retry signs identical bytes; only the timestamp and signature change.
+        - Order is not guaranteed across certificates. For one certificate trust the latest `occurredAt`, or re-check
+          with `POST /partner/v1/verify`.
+        - Planned: during secret rotation the header carries two comma-separated `v1=` values; the code above already accepts either.
+      parameters:
+        - { name: X-SkillPass-Event-Id, in: header, required: true, schema: { type: string, format: uuid } }
+        - { name: X-SkillPass-Timestamp, in: header, required: true, schema: { type: string, description: Unix seconds when this attempt was signed } }
+        - { name: X-SkillPass-Signature, in: header, required: true, schema: { type: string, pattern: '^v1=[0-9a-f]{64}(,v1=[0-9a-f]{64})*$' } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PartnerWebhook' }
+            example:
+              eventId: 6f1c2a9e-4b7d-4e1a-9a55-1d2f3c4b5a6e
+              type: certificate.revoked
+              occurredAt: "2026-11-28T10:00:00Z"
+              data: { certificateNumber: SP-7Q4K-93XD-2M, status: CANCELLED }
+      responses:
+        '2XX': { description: Accepted; no further attempts }
+        default: { description: Retried with backoff until the 72-hour window ends }
+
+paths:
+  /health:
+    get:
+      summary: "[every service] Liveness and dependency check"
+      x-status: built
+      responses:
+        '200': { description: All dependencies up }
+        '503': { description: A dependency (database, broker, Redis) is down }
+
+  # ------------------------------------------------------------------ workflow
+  /auth/login:
+    post:
+      tags: [workflow]
+      summary: "[workflow] Exchange email and password for a JWT"
+      x-status: built
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [email, password], properties: { email: { type: string, format: email }, password: { type: string } } }
+      responses:
+        '200': { description: Token, content: { application/json: { schema: { type: object, properties: { token: { type: string }, expiresIn: { type: integer } } } } } }
+        '401': { $ref: '#/components/responses/Problem' }
+
+  /courses/{courseId}/rules:
+    parameters: [{ name: courseId, in: path, required: true, schema: { type: string, format: uuid } }]
+    get:
+      tags: [workflow]
+      summary: "[workflow] List every rule version of a course"
+      x-status: built
+      security: [{ bearerAuth: [] }]
+      responses: { '200': { description: Versions, newest first, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/RuleVersion' } } } } } }
+    post:
+      tags: [workflow]
+      summary: "[workflow] Publish a new rule version (STATE_OFFICE). Old versions are never changed."
+      x-status: built
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [definition, reason], properties: { definition: { $ref: '#/components/schemas/RuleDefinition' }, reason: { type: string, minLength: 1 } } }
+      responses:
+        '201': { description: New version, content: { application/json: { schema: { $ref: '#/components/schemas/RuleVersion' } } } }
+        '400': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+
+  /courses/{courseId}/rules/{version}:
+    get:
+      tags: [workflow]
+      summary: "[workflow] One rule version"
+      x-status: built
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: courseId, in: path, required: true, schema: { type: string } }
+        - { name: version, in: path, required: true, schema: { type: integer } }
+      responses: { '200': { description: Version }, '404': { $ref: '#/components/responses/Problem' } }
+
+  /batches:
+    get:
+      tags: [workflow]
+      summary: "[workflow] Batches visible to the caller (own centre, own district, or state-wide)"
+      x-status: built
+      security: [{ bearerAuth: [] }]
+      responses: { '200': { description: Batches, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/Batch' } } } } } }
+    post:
+      tags: [workflow]
+      summary: "[workflow] Create a DRAFT batch for one course (CENTRE). Centre and district come from the token."
+      x-status: built
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [courseId], properties: { courseId: { type: string, format: uuid } } } } }
+      responses: { '201': { description: Created }, '403': { $ref: '#/components/responses/Problem' } }
+
+  /batches/{batchId}:
+    get:
+      tags: [workflow]
+      summary: "[workflow] Batch with current stage, who holds it, revisions and decision history"
+      x-status: built
+      security: [{ bearerAuth: [] }]
+      parameters: [{ name: batchId, in: path, required: true, schema: { type: string, format: uuid } }]
+      responses: { '200': { description: Batch detail }, '403': { $ref: '#/components/responses/Problem' } }
+
+  /batches/{batchId}/candidates:
+    put:
+      tags: [workflow]
+      summary: "[workflow] Replace the draft's candidates from a CSV file. All rows or none."
+      description: |
+        Columns: candidate_id, name, dob (YYYY-MM-DD), phone, attendance_pct, theory_marks, practical_marks (optional).
+        At most 500 rows. Allowed only in DRAFT or RETURNED, by the batch's own centre.
+      x-status: built
+      security: [{ bearerAuth: [] }]
+      parameters: [{ name: batchId, in: path, required: true, schema: { type: string, format: uuid } }]
+      requestBody: { required: true, content: { text/csv: { schema: { type: string } } } }
+      responses:
+        '200': { description: Rows saved, content: { application/json: { schema: { type: object, properties: { rows: { type: integer } } } } } }
+        '403': { $ref: '#/components/responses/Problem' }
+        '409': { description: Batch is not editable in its current stage }
+        '422': { description: Every error by row and column; nothing saved, content: { application/problem+json: { schema: { $ref: '#/components/schemas/UploadErrors' } } } }
+
+  /batches/{batchId}/candidates/{candidateId}:
+    patch:
+      tags: [workflow]
+      summary: "[workflow] Fix one candidate row in a DRAFT or RETURNED batch"
+      x-status: built
+      security: [{ bearerAuth: [] }]
+      responses: { '200': { description: Updated }, '400': { $ref: '#/components/responses/Problem' }, '409': { description: Not editable } }
+
+  /batches/{batchId}/eligibility:
+    get:
+      tags: [workflow]
+      summary: "[workflow] Eligibility per candidate with reasons. Draft: against the current rule. Submitted: against the pinned version."
+      x-status: built
+      security: [{ bearerAuth: [] }]
+      responses: { '200': { description: Results, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/Eligibility' } } } } } }
+
+  /batches/{batchId}/submit:
+    post:
+      tags: [workflow]
+      summary: "[workflow] Submit or resubmit (CENTRE). Creates a new revision, pins the current rule version, moves to DISTRICT_REVIEW."
+      x-status: built
+      security: [{ bearerAuth: [] }]
+      responses: { '200': { description: Submitted }, '403': { $ref: '#/components/responses/Problem' }, '409': { description: Not in DRAFT or RETURNED, or no candidates } }
+
+  /batches/{batchId}/decisions:
+    post:
+      tags: [workflow]
+      summary: "[workflow] Approve, return or reject at the batch's current stage"
+      description: |
+        DISTRICT_REVIEW: DISTRICT_OFFICER of the batch's district; approve and reject need two distinct officers, one return ends the revision.
+        QUALITY_REVIEW: QUALITY. STATE_REVIEW: STATE_OFFICE (approve is final and emits batch.approved).
+        One decision per person per revision. Returns 403 for the wrong role, district or stage, or a second decision by the same person.
+      x-status: built
+      security: [{ bearerAuth: [] }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/Decision' } } } }
+      responses:
+        '201': { description: Decision recorded; body shows the batch's resulting stage }
+        '400': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '409': { description: Final approval with no certifiable candidate }
+
+  /batches/{batchId}/overrides:
+    post:
+      tags: [workflow]
+      summary: "[workflow] Override eligibility for one ineligible candidate (STATE_OFFICE, STATE_REVIEW only)"
+      x-status: built
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [candidateId, reason], properties: { candidateId: { type: string }, reason: { type: string, minLength: 1 } } } } }
+      responses:
+        '201': { description: Override recorded }
+        '400': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '409': { description: Candidate already eligible or already overridden }
+
+  /queue:
+    get:
+      tags: [workflow]
+      summary: "[workflow] My open review tasks plus those of officers who delegated to me now, ordered by deadline"
+      x-status: built
+      security: [{ bearerAuth: [] }]
+      responses: { '200': { description: "Tasks: taskId, batchId, stage, dueAt, onBehalfOf (null for my own)" } }
+
+  /delegations:
+    get:
+      tags: [workflow]
+      summary: "[workflow] Delegations I gave or received (state office: all)"
+      x-status: built
+      security: [{ bearerAuth: [] }]
+      responses: { '200': { description: Delegations } }
+    post:
+      tags: [workflow]
+      summary: "[workflow] Hand my queue to a same-district officer for [validFrom, validTo) (DISTRICT_OFFICER)"
+      description: No overlapping windows, no chains (a delegate cannot delegate onward), not to an officer who is away. The delegator comes from the token.
+      x-status: built
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [toOfficerId, validTo]
+              properties:
+                toOfficerId: { type: string, format: uuid }
+                validFrom: { type: string, format: date-time, description: Defaults to now }
+                validTo: { type: string, format: date-time }
+      responses:
+        '201': { description: Created; emits delegation.started when the window has begun }
+        '400': { description: Not a same-district officer, self, or bad window }
+        '403': { $ref: '#/components/responses/Problem' }
+        '409': { description: Overlap, chain, or the delegate is away }
+
+  /delegations/{id}/revoke:
+    post:
+      tags: [workflow]
+      summary: "[workflow] End a delegation early (the delegating officer or the state office); emits delegation.ended"
+      x-status: built
+      security: [{ bearerAuth: [] }]
+      parameters: [{ name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+      responses: { '200': { description: Revoked }, '403': { $ref: '#/components/responses/Problem' }, '409': { description: Already ended } }
+
+  /tasks/stuck:
+    get:
+      tags: [workflow]
+      summary: "[workflow] Open tasks nobody could take (STATE_OFFICE)"
+      x-status: built
+      security: [{ bearerAuth: [] }]
+      responses: { '200': { description: Tasks with no assignee } }
+
+  /tasks/{taskId}/reassign:
+    post:
+      tags: [workflow]
+      summary: "[workflow] Move a task to an available officer (STATE_OFFICE); emits task.reassigned (MANUAL)"
+      x-status: built
+      security: [{ bearerAuth: [] }]
+      parameters: [{ name: taskId, in: path, required: true, schema: { type: string, format: uuid } }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [toUserId], properties: { toUserId: { type: string, format: uuid } } } } }
+      responses: { '200': { description: Reassigned }, '403': { $ref: '#/components/responses/Problem' }, '409': { description: Task closed or officer not available } }
+
+  # --------------------------------------------------------------- certificate
+  /certificates/{certificateId}/cancel:
+    post:
+      tags: [certificate]
+      summary: "[certificate] Cancel a VALID certificate with a reason (STATE_OFFICE). Final (A-18)."
+      description: |
+        Conditional `UPDATE … WHERE status = 'VALID'`: of concurrent cancels exactly one succeeds. In the same transaction it writes
+        an audit row and `certificate.revoked` (full state, reason, actor, revokedAt). The body is strict: it carries the reason only;
+        any other field (for example an actor) is rejected with 400.
+      x-status: built
+      security: [{ bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/CertificateId' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: false, required: [reason], properties: { reason: { type: string, minLength: 1, maxLength: 1000 } } }
+      responses:
+        '200': { description: Cancelled, content: { application/json: { schema: { $ref: '#/components/schemas/CancelResult' } } } }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { description: Not VALID (already cancelled, replaced, or not yet issued) }
+
+  /certificates/{certificateId}/download:
+    get:
+      tags: [certificate]
+      summary: "[certificate] Download the PDF through a signed, expiring link (FR-21, A-09)"
+      description: |
+        `sig` = base64url HMAC-SHA256 over `download.v1.<certificateId>.<exp>`. A tampered, expired, foreign-key or
+        other-certificate link gets the same 403. Only a VALID certificate's PDF is served (NN-05).
+      x-status: built
+      security: [{ signedLinkSig: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/CertificateId' }
+        - { name: exp, in: query, required: true, schema: { type: integer, description: Unix seconds } }
+        - { name: sig, in: query, required: true, schema: { type: string, pattern: '^[A-Za-z0-9_-]+$', maxLength: 128 } }
+      responses:
+        '200':
+          description: PDF
+          headers:
+            Content-Disposition: { schema: { type: string, examples: ['attachment; filename="SP-7Q4K-93XD-2M.pdf"'] } }
+            Cache-Control: { schema: { const: 'private, no-store' } }
+          content: { application/pdf: { schema: { type: string, format: binary } } }
+        '400': { $ref: '#/components/responses/Problem' }
+        '403': { description: Invalid or expired link, content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } } }
+        '404': { description: Unknown certificate, or not issued yet }
+        '410': { description: Certificate is CANCELLED or REPLACED }
+
+  /certificates/{certificateId}/download-link:
+    post:
+      tags: [certificate]
+      summary: "[certificate] Mint a 30-day signed download link (STATE_OFFICE)"
+      x-status: built
+      security: [{ bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/CertificateId' }]
+      responses:
+        '201':
+          description: Link
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  url: { type: string, format: uri }
+                  expiresAt: { type: string, format: date-time }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+
+  /internal/events:
+    get:
+      tags: [certificate]
+      summary: "[certificate] Paged domain-event feed over the retained outbox (moment 11 rebuilds; admin only, never on a request path)"
+      description: |
+        Events on `skillpass.events` in `seq` order; render work items are excluded. The outbox is append-only (trigger), so a
+        replay from `afterSeq=0` always sees every event. Page until `hasMore` is false, passing `nextSeq` as the next `afterSeq`.
+      x-status: built
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: afterSeq, in: query, schema: { type: integer, minimum: 0, default: 0 } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 1000, default: 500 } }
+      responses:
+        '200':
+          description: One page
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [events, nextSeq, hasMore]
+                properties:
+                  events:
+                    type: array
+                    items: { type: object, required: [seq, event], properties: { seq: { type: integer }, event: { $ref: '#/components/schemas/EventEnvelope' } } }
+                  nextSeq: { type: integer, description: Last seq on this page, or afterSeq when empty }
+                  hasMore: { type: boolean }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+
+  # -------------------------------------------------------------- notification
+  /providers/receipts:
+    post:
+      tags: [notification]
+      summary: "[notification] Delivery receipt callback from the WhatsApp/SMS provider"
+      description: |
+        Matched to a delivery by `idempotencyKey` (one per certificate and channel, A-12). A receipt that arrives before the send
+        response is kept and applied when the response lands. A WhatsApp receipt after the SMS fallback started is recorded as
+        `late`, and a pending SMS is cancelled if it has not gone out yet.
+      x-status: built
+      security: [{ providerToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [channel, messageId, idempotencyKey, status]
+              properties:
+                channel: { enum: [WHATSAPP, SMS] }
+                messageId: { type: string, maxLength: 200 }
+                idempotencyKey: { type: string, maxLength: 200 }
+                status: { const: DELIVERED }
+                deliveredAt: { type: string, format: date-time }
+      responses:
+        '200':
+          description: Applied (or recognised as a duplicate)
+          content:
+            application/json:
+              schema: { type: object, properties: { result: { enum: [duplicate, unmatched, recorded, delivered, late] } } }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { description: Missing or wrong provider token }
+
+  # -------------------------------------------------------------- verification
+  /verify/{number}:
+    get:
+      tags: [verification]
+      summary: "[verification] Public verification page (HTML, no JS). The QR code points here (A-21)."
+      x-status: in-progress
+      parameters: [{ $ref: '#/components/parameters/CertificateNumber' }]
+      responses:
+        '200': { description: HTML page for any status, including NOT_FOUND; Cache-Control no-store, content: { text/html: {} } }
+        '429': { $ref: '#/components/responses/TooMany' }
+
+  /api/verify/{number}:
+    get:
+      tags: [verification]
+      summary: "[verification] Public verification (JSON). Minimal fields only; per-IP limit."
+      x-status: in-progress
+      parameters: [{ $ref: '#/components/parameters/CertificateNumber' }]
+      responses:
+        '200': { description: Result (Cache-Control no-store), content: { application/json: { schema: { $ref: '#/components/schemas/VerifyResult' } } } }
+        '429': { $ref: '#/components/responses/TooMany' }
+
+  /partner/v1/verify:
+    post:
+      tags: [verification]
+      summary: "[verification] Bulk verify up to 1,000 numbers; one result per number, in request order"
+      description: |
+        Per key (A-15): token buckets on requests/min and lookups/min (charged per number), plus a cap on concurrent requests.
+        Served from a separate database pool so partner bursts cannot starve public lookups (moment 10). Each found number is
+        recorded as checked by this partner, which is what entitles it to webhooks (A-16).
+      x-status: in-progress
+      security: [{ partnerKey: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [numbers], properties: { numbers: { type: array, minItems: 1, maxItems: 1000, items: { type: string, maxLength: 64 } } } }
+      responses:
+        '200': { description: Results, content: { application/json: { schema: { type: object, properties: { results: { type: array, items: { $ref: '#/components/schemas/VerifyResult' } } } } } } }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { description: Missing, unknown or revoked key }
+        '429': { $ref: '#/components/responses/TooMany' }
+
+  /partner/v1/changes:
+    get:
+      tags: [verification]
+      summary: "[verification] Catch-up feed: status changes to certificates this partner has checked"
+      x-status: planned
+      security: [{ partnerKey: [] }]
+      parameters: [{ name: since, in: query, required: true, schema: { type: string, format: date-time } }]
+      responses: { '200': { description: Changes in time order } }
