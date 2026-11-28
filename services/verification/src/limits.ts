@@ -102,7 +102,8 @@ export function memoryLimiter(clock: () => number = Date.now): Limiter {
 export function redisLimiter(redis: Redis, opts: { prefix?: string; log: Logger; timeoutMs?: number }): Limiter {
   const prefix = opts.prefix ?? "verification:";
   const fallback = memoryLimiter();
-  const timeout = opts.timeoutMs ?? 150;
+  // A slow Redis is treated like a down one: past this, the per-process fallback decides.
+  const timeout = opts.timeoutMs ?? 500;
   const slotTtlMs = 60_000; // a crashed request frees its slot after this
   const run = <T>(p: Promise<T>) =>
     Promise.race([p, new Promise<never>((_, rej) => setTimeout(() => rej(new Error("redis timeout")), timeout).unref())]);

@@ -61,7 +61,7 @@ describe.skipIf(!enabled)("partner bulk API: 1,000 per request, per-key token bu
       checks: {},
       features: {
         lookup: createLookup({ db: db.db, cache, log }),
-        limiter: redisLimiter(r.redis, { prefix: r.prefix, log }),
+        limiter: redisLimiter(r.redis, { prefix: r.prefix, log, timeoutMs: 5_000 }), // test Redis semantics, not the fallback
         publicPerIpPerMin: 1000,
         partnerDb: partnerPool.db,
       },
