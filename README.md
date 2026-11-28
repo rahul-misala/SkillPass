@@ -14,8 +14,9 @@ SkillPass decides who qualifies for a certificate, gets the certificate to the c
 | `@skillpass/shared`: JWT, Zod `validate`, outbox, relay, inbox consumer, topology, correlation logging, event catalogue | **Done** | Unit tests plus integration tests against real Postgres and RabbitMQ |
 | Append-only outbox (delete/truncate trigger) | **Done** | Migration `0001_outbox_append_only.sql` in every service |
 | Demo seed data (districts, centres, course, users, partner key, webhook endpoint) | **Done** | Idempotent seeds run at startup |
-| workflow: login, versioned rules, batches, CSV upload, eligibility, submit/resubmit, district → quality → state decisions, override, `batch.approved` | **Done** | 34 tests on a fresh Postgres per file: moments 1–3, NN-01/04/08/09/12. Rule v1 and a third Pune officer seeded. |
-| workflow: delegation, SLA scheduler, corrections, stuck-work view, consuming `certificate.*` events | Not started | Next step (moment 9). Until it lands, workflow parks the `certificate.*` / `notification.*` events it is bound to. |
+| workflow: login, versioned rules, batches, CSV upload, eligibility, submit/resubmit, district → quality → state decisions, override, `batch.approved` | **Done** | Moments 1–3, NN-01/04/08/09/12. Rule v1 and a third Pune officer seeded. |
+| workflow: review tasks, delegation, SLA scheduler (moment 9) | **Done** | Only the assignee or their live delegate can decide; delegate votes count as the delegator's (A-06); reassign at 75%, escalate at deadline to the district senior, else the state office's stuck list, which the state office reassigns (it never votes). `FOR UPDATE SKIP LOCKED` scheduler. 44 workflow tests in all. |
+| workflow: corrections, full stuck-work view, consuming `certificate.*` / `notification.*` events | Not started | Workflow parks the `certificate.*` / `notification.*` events it is bound to until then. The stuck-work view covers stuck tasks only. |
 | notification: WhatsApp → SMS fallback, receipts, signed partner webhooks | **Done** | Consumes `certificate.issued` and `partner.webhook.requested`; DB-scheduled retries (SKIP LOCKED + lease); late-receipt handling (A-12); HMAC webhooks with jittered backoff and 72h dead-letter. Integration tests against real Postgres, RabbitMQ and the mocks. State-office list/retry endpoints not built yet |
 | certificate, verification features | Not started | Health endpoints only |
 | mocks: WhatsApp, SMS, partner portal stand-ins | **Done** | Idempotency keys (same key → same result); faults: `offline`, `failureRate`, `latencyMs`, `timeout`, `lateReceiptMs`; receipt callbacks; partner receiver verifies HMAC and dedupes by event id |
@@ -591,6 +592,7 @@ Compose is the local and demo target. This section describes how the same contai
 - All configuration is environment variables, validated by Zod at startup. A service with bad config exits immediately with a readable error instead of half-starting.
 - Secrets (`JWT_SECRET`, database passwords, partner webhook secrets, the signed-link key) come from the platform's secret store, never from images or the repository. `.env.example` values are for local use only.
 - `JWT_SECRET` must be the same in every service and at least 32 characters. Rotating it logs everyone out; RS256 with JWKS (next step) removes the shared secret.
+- workflow SLAs (A-05) are `SLA_DISTRICT_SECONDS`, `SLA_QUALITY_SECONDS` and `SLA_STATE_SECONDS` (defaults 48h, 48h, 24h); `SLA_POLL_MS` (default 30 s) sets how often the scheduler runs. Every replica runs the scheduler; `SKIP LOCKED` keeps them off each other's tasks. `JWT_TTL` (default `15m`) sets staff token lifetime.
 
 ### Releases
 
@@ -870,10 +872,66 @@ paths:
 
   /queue:
     get:
-      summary: "[workflow] Batches waiting for the caller, ordered by deadline"
+      summary: "[workflow] My open review tasks plus those of officers who delegated to me now, ordered by deadline"
       x-status: built
       security: [{ bearerAuth: [] }]
-      responses: { '200': { description: Queue } }
+      responses:
+        '200':
+          description: "Tasks: taskId, batchId, stage, dueAt, onBehalfOf (null for my own)"
+
+  /delegations:
+    get:
+      summary: "[workflow] Delegations I gave or received (state office: all)"
+      x-status: built
+      security: [{ bearerAuth: [] }]
+      responses: { '200': { description: Delegations } }
+    post:
+      summary: "[workflow] Hand my queue to a same-district officer for [validFrom, validTo) (DISTRICT_OFFICER)"
+      description: No overlapping windows, no chains (a delegate cannot delegate onward), not to an officer who is away. The delegator comes from the token.
+      x-status: built
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [toOfficerId, validTo]
+              properties:
+                toOfficerId: { type: string, format: uuid }
+                validFrom: { type: string, format: date-time, description: Defaults to now }
+                validTo: { type: string, format: date-time }
+      responses:
+        '201': { description: Created; emits delegation.started when the window has begun }
+        '400': { description: Not a same-district officer, self, or bad window }
+        '403': { $ref: '#/components/responses/Problem' }
+        '409': { description: Overlap, chain, or the delegate is away }
+
+  /delegations/{id}/revoke:
+    post:
+      summary: "[workflow] End a delegation early (the delegating officer or the state office); emits delegation.ended"
+      x-status: built
+      security: [{ bearerAuth: [] }]
+      parameters: [{ name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+      responses: { '200': { description: Revoked }, '403': { $ref: '#/components/responses/Problem' }, '409': { description: Already ended } }
+
+  /tasks/stuck:
+    get:
+      summary: "[workflow] Open tasks nobody could take (STATE_OFFICE)"
+      x-status: built
+      security: [{ bearerAuth: [] }]
+      responses: { '200': { description: Tasks with no assignee } }
+
+  /tasks/{taskId}/reassign:
+    post:
+      summary: "[workflow] Move a task to an available officer (STATE_OFFICE); emits task.reassigned (MANUAL)"
+      x-status: built
+      security: [{ bearerAuth: [] }]
+      parameters: [{ name: taskId, in: path, required: true, schema: { type: string, format: uuid } }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [toUserId], properties: { toUserId: { type: string, format: uuid } } } } }
+      responses: { '200': { description: Reassigned }, '403': { $ref: '#/components/responses/Problem' }, '409': { description: Task closed or officer not available } }
 
   /certificates/{certificateId}/download:
     get:
@@ -1041,7 +1099,7 @@ Concurrency tests fire requests with `Promise.all` against a real database. A mo
 | Moment 4, A-12: WhatsApp offline → SMS fallback; late receipt after fallback recorded; never two sends on one channel | notification `delivery` | Messaging + mocks | Planned (step 4) |
 | NN-11: webhook signature verifies with the guide's code; tampered body or old timestamp fails; retried until partner returns | notification `webhook` | Service + mocks | Planned (step 4) |
 | Moment 8: correction → new VALID certificate, old REPLACED → new, both events | certificate `correction` | Messaging | Planned (step 5) |
-| Moment 9, NN-01: delegation reroutes; ended delegation → 403; SLA reassign at 75%, escalate at 100% | workflow `delegation`, `sla` | Service | Planned (step 5) |
+| Moment 9, NN-01, A-04/05/06: only assignee or live delegate decides; revoked or expired delegation → 403; delegate + delegator never two votes; least-loaded assignment; SLA reassign at 75%, escalate at the deadline to senior, else state stuck list; locked tasks skipped by a second scheduler | `workflow/test/delegation-sla.test.ts` (4 s SLAs from config; the SKIP LOCKED test fails if SKIP LOCKED is removed) | Service | **Exists** |
 | Moment 11 / FR-29: projection wiped and rebuilt → identical answers for every number | verification `rebuild` | E2E | Planned (step 7) |
 
 ### Running
@@ -1068,7 +1126,9 @@ The first concurrency test for Moment 3 passed even with the row lock removed, b
 
 - Uploads accept **CSV only** for now; XLSX (FR-04) follows. Files are capped at 500 rows.
 - The upload template includes a `dob` column, because `batch.approved` carries date of birth for the certificate.
-- A split district vote (one approve, one reject) leaves the batch in district review until a third officer decides. Districts with only two officers need the state office to step in.
+- A split district vote (one approve, one reject) opens a tie-break task for a third officer. In a district with too few free officers (the demo's Nashik has one), the missing task goes to the state office's stuck list, and the state office must reassign it to someone who can vote.
+- Delegation does not move tasks: the delegate acts on the delegator's tasks while the window is live, so nothing needs undoing when it ends. An officer whose task was taken away for lateness gets no other task on that revision.
+- SLA deadlines are fixed when a task is created; an SLA reassignment does not restart the clock, so the new assignee may be escalated soon after.
 - A batch with no eligible or overridden candidate cannot be given final approval (409). It must be returned or rejected.
 - Resubmitting a returned batch re-evaluates it against the current rule version (A-01), so a candidate eligible in revision 1 can become ineligible in revision 2.
 - A candidate may receive the same certificate on both WhatsApp and SMS if a late WhatsApp receipt arrives after the SMS fallback (A-12).
@@ -1077,4 +1137,4 @@ The first concurrency test for Moment 3 passed even with the row lock removed, b
 - Migrations run at service startup. With several replicas they should run as a separate job (see [7](#7-deployment)).
 - Fault-injection settings in the mocks are held in memory and reset on restart.
 - Messages and certificates are English only (A-25).
-- Delegation, SLA reassignment, corrections and the stuck-work view arrive in step 5; until then those requirements (FR-13, FR-14, FR-16, FR-19) are not met.
+- Corrections and the rest of the stuck-work view (stuck issuance, failed deliveries and webhooks, parked messages) arrive in step 5; until then FR-16 is only partly met and FR-19 is not met.
