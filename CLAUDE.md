@@ -1,0 +1,6 @@
+- Each service Owns its DB; never query another service's DB.
+- State change + outbox row in ONE Transaction. Consumer use the inbox Helper
+- Handlers ide,potent; projections apply only higher aggregateVersion
+- Actors always from JWT, never from body. Zod on every input
+- Enforce invariants with DB Constraints first(README 1.3)
+- Write the test for a momoent before the code. small diffs.

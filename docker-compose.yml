@@ -1,0 +1,139 @@
+name: skillpass
+
+x-service-env: &service-env
+  NODE_ENV: production
+  LOG_LEVEL: info
+  RABBITMQ_URL: amqp://${RABBITMQ_USER:-skillpass}:${RABBITMQ_PASSWORD:-skillpass}@rabbitmq:5672
+  JWT_SECRET: ${JWT_SECRET:-dev-only-change-me-at-least-32-characters-long}
+
+x-service-deps: &service-deps
+  postgres: { condition: service_healthy }
+  rabbitmq: { condition: service_healthy }
+
+x-healthcheck: &node-health
+  interval: 5s
+  timeout: 3s
+  start_period: 20s
+  retries: 12
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      WORKFLOW_DB_PASSWORD: ${WORKFLOW_DB_PASSWORD:-workflow_pw}
+      CERTIFICATE_DB_PASSWORD: ${CERTIFICATE_DB_PASSWORD:-certificate_pw}
+      NOTIFICATION_DB_PASSWORD: ${NOTIFICATION_DB_PASSWORD:-notification_pw}
+      VERIFICATION_DB_PASSWORD: ${VERIFICATION_DB_PASSWORD:-verification_pw}
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+      - ./infra/postgres/init:/docker-entrypoint-initdb.d:ro
+    ports: ["${POSTGRES_PORT:-5432}:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres && PGPASSWORD=$$POSTGRES_PASSWORD psql -h 127.0.0.1 -U postgres -d verification_db -tAc 'select 1'"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    ports: ["${REDIS_PORT:-6379}:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-skillpass}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-skillpass}
+    volumes:
+      - rabbit-data:/var/lib/rabbitmq
+    ports:
+      - "${RABBITMQ_PORT:-5672}:5672"
+      - "${RABBITMQ_UI_PORT:-15672}:15672"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  workflow:
+    build: { context: ., dockerfile: services/workflow/Dockerfile }
+    environment:
+      <<: *service-env
+      PORT: 4001
+      DATABASE_URL: postgres://workflow_user:${WORKFLOW_DB_PASSWORD:-workflow_pw}@postgres:5432/workflow_db
+      DEMO_USER_PASSWORD: ${DEMO_USER_PASSWORD:-demo1234}
+    depends_on: *service-deps
+    ports: ["4001:4001"]
+    healthcheck: { test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:4001/health >/dev/null || exit 1"], <<: *node-health }
+    restart: unless-stopped
+
+  certificate:
+    build: { context: ., dockerfile: services/certificate/Dockerfile }
+    environment:
+      <<: *service-env
+      PORT: 4002
+      DATABASE_URL: postgres://certificate_user:${CERTIFICATE_DB_PASSWORD:-certificate_pw}@postgres:5432/certificate_db
+      PDF_DIR: /data/pdf
+    volumes:
+      - pdf-data:/data/pdf
+    depends_on: *service-deps
+    ports: ["4002:4002"]
+    healthcheck: { test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:4002/health >/dev/null || exit 1"], <<: *node-health }
+    restart: unless-stopped
+
+  notification:
+    build: { context: ., dockerfile: services/notification/Dockerfile }
+    environment:
+      <<: *service-env
+      PORT: 4003
+      DATABASE_URL: postgres://notification_user:${NOTIFICATION_DB_PASSWORD:-notification_pw}@postgres:5432/notification_db
+      DEMO_PARTNER_WEBHOOK_URL: http://mocks:4005/partner/webhook
+      DEMO_PARTNER_WEBHOOK_SECRET: ${DEMO_PARTNER_WEBHOOK_SECRET:-whsec_demo_0123456789abcdef}
+    depends_on:
+      <<: *service-deps
+      mocks: { condition: service_healthy }
+    ports: ["4003:4003"]
+    healthcheck: { test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:4003/health >/dev/null || exit 1"], <<: *node-health }
+    restart: unless-stopped
+
+  verification:
+    build: { context: ., dockerfile: services/verification/Dockerfile }
+    environment:
+      <<: *service-env
+      PORT: 4004
+      DATABASE_URL: postgres://verification_user:${VERIFICATION_DB_PASSWORD:-verification_pw}@postgres:5432/verification_db
+      REDIS_URL: redis://redis:6379
+      DEMO_PARTNER_API_KEY: ${DEMO_PARTNER_API_KEY:-sp_demo_partner_key_0123456789abcdef}
+    depends_on:
+      <<: *service-deps
+      redis: { condition: service_healthy }
+    ports: ["4004:4004"]
+    healthcheck: { test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:4004/health >/dev/null || exit 1"], <<: *node-health }
+    restart: unless-stopped
+
+  mocks:
+    build: { context: ., dockerfile: services/mocks/Dockerfile }
+    environment:
+      NODE_ENV: production
+      PORT: 4005
+    ports: ["4005:4005"]
+    healthcheck: { test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:4005/health >/dev/null || exit 1"], <<: *node-health }
+    restart: unless-stopped
+
+  web:
+    build: { context: ., dockerfile: web/Dockerfile }
+    ports: ["8080:80"]
+    depends_on:
+      workflow: { condition: service_healthy }
+    restart: unless-stopped
+
+volumes:
+  pg-data:
+  rabbit-data:
+  pdf-data:

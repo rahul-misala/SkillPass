@@ -4,6 +4,33 @@ SkillPass decides who qualifies for a certificate, gets the certificate to the c
 
 > Status: design draft. This README holds the requirements note, the assumptions made where the brief is unclear, the architecture and the event catalogue. Setup, deployment, API docs and test notes will follow in their own sections and files.
 
+## Build scope for this submission
+
+The full design is described below. For this submission some parts are simplified so the time goes into the core: correct approvals, exactly-once issuance, reliable delivery and always-on verification. Where this section and the design below differ, this section describes what is actually built.
+
+### Built
+
+- **workflow:** versioned course rules; batch upload with all-or-nothing validation and a row-level error report; eligibility pinned to a rule version; district (two-officer) → quality → state approval chain with send-back, reject and override-with-reason; delegation with time windows; SLA scheduler that reassigns and escalates; correction requests; append-only audit trail; login issuing **HS256 JWTs signed with a shared secret**.
+- **certificate:** idempotent issuance per `(batchId, candidateId)`; unique random numbers; PDF rendering with QR, stored on a **local Docker volume**; cancel; replace on correction; signed download links.
+- **notification:** WhatsApp → SMS fallback with provider idempotency keys and late-receipt handling; HMAC-signed partner webhooks with backoff and a parking queue.
+- **verification:** status projection; public verify page and QR; partner bulk API (up to 1,000 per request); Redis cache and per-key rate limiting; partner lookup log; projection rebuild.
+  - The rebuild pulls certificate's `/internal/events` feed. That call is an **admin operation** started by an operator. It is **not on any request path**: no verify request, page or partner call ever reaches another service.
+- **Messaging:** RabbitMQ topic exchange, per-service quorum queues, retry and parking queues, transactional outbox and inbox in every service.
+- **Tracing:** a `correlationId` passed in HTTP and AMQP headers and written to every **pino** log line, so one ID follows a batch, certificate, message or event across services.
+- **Candidate access:** the **signed link** in the WhatsApp/SMS message is enough to download a PDF or request a correction.
+- **web:** plain React SPA with live updates over SSE.
+- **mocks:** WhatsApp, SMS and partner portal stand-ins with fault injection.
+- **Ops:** Docker Compose single-command start, demo data, and automated tests for the moments and non-negotiables.
+
+### Designed, not built yet
+
+| Design | Built instead | Status |
+|---|---|---|
+| MinIO / S3 object storage for PDFs | Local Docker volume owned by the certificate service | **Next step** |
+| OpenTelemetry collector + Jaeger traces | `correlationId` in pino logs | **Next step** |
+| RS256 JWTs + JWKS verified offline by each service | HS256 JWTs with one shared secret | **Next step** |
+| Candidate one-time code (OTP) by SMS on top of the signed link | Signed link only | **Next step** |
+
 ---
 
 ## Contents
@@ -125,7 +152,7 @@ These are the decisions made where the brief is silent or ambiguous. Each one is
 | **A-06** | Delegation rules | A delegation goes only to an active officer **in the same district with the same role**, for a set `[from, to)` window. There are no chains: a delegate cannot delegate onward. Work that has been delegated still counts as the original officer's for the two-officer rule, so an officer and their delegate cannot both approve the same batch as two different people. |
 | **A-07** | Can one person act at two stages? | No. An officer who approved at district level cannot act on the same batch at quality or state level. Centre staff can never approve. |
 | **A-08** | How candidates are identified | Each candidate has a stable candidate ID (the mission's registration number) given by the centre. "Same candidate" means the same candidate ID. The phone number is contact data, not identity. |
-| **A-09** | How candidates authenticate (they have no account) | The delivery message contains a signed link (HMAC, 30-day expiry). Downloading the PDF or requesting a correction also needs a 6-digit one-time code sent by SMS to the registered phone. |
+| **A-09** | How candidates authenticate (they have no account) | The delivery message contains a signed link (HMAC, 30-day expiry), scoped to that one certificate. For this submission the signed link alone allows downloading the PDF and requesting a correction. **Next step:** also require a 6-digit one-time code sent by SMS to the registered phone. |
 | **A-10** | What a correction can change | Only holder details that do not affect eligibility: name spelling, date of birth, father's or guardian's name. Changes to marks or attendance are out of scope; they go back through the centre as a new batch revision. |
 | **A-11** | Correction outcome | The new certificate gets a **new number**. The old certificate shows `REPLACED → <new number>` forever. The replacement is valid immediately, and both events are kept. |
 | **A-12** | "Exactly one certificate on their phone" when both channels are unreliable | "Exactly one certificate" means one certificate (one number, one PDF), not one message. The system never sends twice on the same channel; every attempt carries a provider idempotency key. If a late WhatsApp receipt arrives after the SMS fallback went out, the candidate may get the same certificate on both channels. That is accepted and recorded. |
@@ -136,11 +163,11 @@ These are the decisions made where the brief is silent or ambiguous. Each one is
 | **A-17** | Webhook retry window | Exponential backoff with jitter for up to **72 hours** (the brief says an hour; the deployment plan says a day). After that, the webhook is dead-lettered and shown to the state office. Partners can also catch up through a `GET /partner/changes?since=` endpoint. |
 | **A-18** | Cancellation finality | A cancellation is final. A wrongly cancelled certificate is fixed by issuing a new certificate through a correction, never by un-cancelling. |
 | **A-19** | Verification freshness | Status changes reach verification within seconds. The target is under 60 seconds end to end at p99, which covers "an employer checking it a minute later". The cache TTL of 30s is a backstop for explicit invalidation. |
-| **A-20** | Who issues user identities | User accounts, roles, districts and delegations live in the **workflow** service, which issues short-lived RS256 JWTs (15 minutes). Other services verify tokens offline through a cached JWKS, so a workflow outage does not stop other services from checking existing sessions. Login is unavailable during that outage, which is acceptable because verification needs no login. |
+| **A-20** | Who issues user identities | User accounts, roles, districts and delegations live in the **workflow** service, which issues short-lived HS256 JWTs (15 minutes) signed with one secret shared by all services through environment config. Every service verifies tokens locally with that secret, so a workflow outage does not stop other services from checking existing sessions. Login is unavailable during that outage, which is acceptable because verification needs no login. The trade-off is that any service holding the secret could also mint tokens. **Next step:** RS256 with a JWKS endpoint, so only workflow can sign and the other services only verify. |
 | **A-21** | Where the public verification page lives | Verification serves its own minimal server-rendered page at `/verify/:number`, so QR scans keep working even when the `web` SPA is down. |
 | **A-22** | Spreadsheet format | CSV and XLSX with a published column template. Up to 500 rows per file. Re-uploading the same file to the same draft is idempotent (keyed by content hash). |
 | **A-23** | Live updates for public users | Only signed-in users get live updates (SSE). Public and partner verification is request and response. |
-| **A-24** | Data stores locally | One PostgreSQL container with **one database and one DB user per service**. A service cannot read another's database. In production these can be separate instances. Certificate PDFs go in S3-compatible object storage (MinIO locally). |
+| **A-24** | Data stores locally | One PostgreSQL container with **one database and one DB user per service**. A service cannot read another's database. In production these can be separate instances. Certificate PDFs are stored on a local Docker volume (`pdf-data`) mounted only into the certificate service and served only through signed download links. **Next step:** S3-compatible object storage (MinIO locally, S3 in production). |
 | **A-25** | Languages | Certificates and messages are in English for this version. The template engine allows adding regional languages later. |
 
 ---
@@ -185,7 +212,7 @@ flowchart LR
         NOTDB[("notification_db<br/>+ outbox / inbox")]
         VERDB[("verification_db<br/>+ outbox / inbox")]
         REDIS[("Redis<br/>verify cache · rate limits")]
-        OBJ[("MinIO / S3<br/>certificate PDFs")]
+        OBJ[("pdf-data<br/>local Docker volume<br/>certificate PDFs")]
     end
 
     %% ---------- Mocks ----------
@@ -196,7 +223,7 @@ flowchart LR
         PPM["Partner portal mock<br/>(webhook receiver)"]
     end
 
-    OTEL["OpenTelemetry collector<br/>→ Jaeger (traces)"]
+    LOGS["pino JSON logs<br/>correlationId on every line"]
 
     %% ---------- Sync (HTTP) ----------
     CEN & OFF & STO & CAN --> WEB
@@ -234,7 +261,7 @@ flowchart LR
     SMS -. "late delivery receipts" .-> NOTIF
 
     %% ---------- Observability ----------
-    WF & CERT & NOTIF & VER & WEB -. "traces · logs · metrics" .-> OTEL
+    WF & CERT & NOTIF & VER & WEB -. "structured logs" .-> LOGS
 ```
 
 Solid arrows are synchronous HTTP. Dotted arrows are asynchronous: events through RabbitMQ, or callbacks. No service calls another service's API to finish a user's request; everything between services goes through events.

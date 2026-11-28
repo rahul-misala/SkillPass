@@ -1,0 +1,24 @@
+{
+  "name": "skillpass",
+  "version": "1.0.0",
+  "description": "SkillPass decides who qualifies for a certificate, gets the certificate to the candidate's phone, and lets anyone, person or machine, check that it is genuine, even when parts of the system are failing.",
+  "private": true,
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/rahul-misala/SkillPass.git"
+  },
+  "license": "ISC",
+  "workspaces": [
+    "packages/*",
+    "services/*",
+    "web"
+  ],
+  "scripts": {
+    "build": "npm run build -w @skillpass/shared && npm run build -w services/workflow -w services/certificate -w services/notification -w services/verification -w services/mocks",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "test": "npm run test --workspaces --if-present",
+    "test:integration": "npm run test:integration -w @skillpass/shared",
+    "db:generate": "npm run db:generate --workspaces --if-present"
+  }
+}
