@@ -747,7 +747,6 @@ The first concurrency test for Moment 3 passed even with the row lock removed, b
 - The verification cache can serve a stale status for up to 30 seconds if an invalidation is lost; normal propagation is seconds (A-19).
 - **Rebuild NOT_FOUND window:** a rebuild truncates the projection and then replays page by page, so until the replay reaches a number, a lookup that misses the Redis cache answers `NOT_FOUND` (it never answers VALID for a cancelled certificate). This fits moment 11, where the data is already lost; a shadow table swapped in at the end would remove the window.
 - **Course shows the course ID:** `certificate.*` events carry `courseId` only, so the verify page and API show the ID in the `course` field (A-14 asks for the course). Adding an optional `courseName` to `batch.approved` and the certificate state, without breaking either, is the follow-up.
-- The rebuild calls certificate's feed with a short-lived `SYSTEM` token; the feed currently accepts `STATE_OFFICE` only, so a rebuild against the real feed fails with 403 until it also accepts `SYSTEM`.
 - Partner API keys cannot yet be issued, rotated or revoked through the API (FR-26 is planned); the seeded demo key is used.
 - Partner and per-IP limits are per instance while Redis is unreachable or slower than 500 ms (in-memory fallback), so a caller can briefly get more than its global budget.
 - Outbox and inbox tables grow without limit. The outbox is kept on purpose as the event log; inbox rows older than the longest retry window could be pruned, but no pruning job exists yet.

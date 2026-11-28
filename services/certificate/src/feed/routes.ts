@@ -15,11 +15,12 @@ const Query = z.object({
  * seq is assigned at insert, not commit, so a page may miss an event that commits a moment later
  * with a lower seq; the live verification queue still delivers it and the projection keeps the
  * highest aggregateVersion, so a rebuild followed by the live stream converges.
+ * Readers: the state office, and verification's rebuild job with a short-lived SYSTEM token.
  * Admin operation only, never on a request path (README 1.3 NN-10).
  */
 export function feedRouter({ db, jwtSecret }: { db: Db; jwtSecret: string }): Router {
   const r = Router();
-  r.get("/internal/events", requireAuth(jwtSecret), requireRole("STATE_OFFICE"), validate("query", Query), async (req, res) => {
+  r.get("/internal/events", requireAuth(jwtSecret), requireRole("STATE_OFFICE", "SYSTEM"), validate("query", Query), async (req, res) => {
     const { afterSeq, limit } = req.query as unknown as z.infer<typeof Query>;
     const result = await db.execute(sql`
       SELECT seq, envelope FROM outbox

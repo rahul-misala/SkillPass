@@ -138,6 +138,14 @@ describe.skipIf(!dbEnabled)("signed downloads (FR-21, NN-07) and the event feed 
       expect((await request(app).get(`/internal/events`)).status).toBe(401);
     });
 
+    it("moment 11: verification's rebuild (SYSTEM token) may read the feed; other roles may not", async () => {
+      const sys = await feed(`?afterSeq=0&limit=1000`, "SYSTEM");
+      expect(sys.status).toBe(200);
+      expect(sys.body.events.length).toBeGreaterThan(0);
+      expect((await feed(``, "CENTRE")).status).toBe(403);
+      expect((await feed(``, "DISTRICT_OFFICER")).status).toBe(403);
+    });
+
     it("the outbox is never deleted, so a replay always starts from seq 0", async () => {
       await expect(rows(db, `DELETE FROM outbox`)).rejects.toThrow(/append-only/);
       expect(await count(db, `SELECT count(*) n FROM outbox WHERE published_at IS NULL`)).toBeGreaterThan(0);

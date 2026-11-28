@@ -833,7 +833,7 @@ paths:
   /internal/events:
     get:
       tags: [certificate]
-      summary: "[certificate] Paged domain-event feed over the retained outbox (moment 11 rebuilds; admin only, never on a request path)"
+      summary: "[certificate] Paged domain-event feed over the retained outbox (moment 11 rebuilds; STATE_OFFICE or SYSTEM token, never on a request path)"
       description: |
         Events on `skillpass.events` in `seq` order; render work items are excluded. The outbox is append-only (trigger), so a
         replay from `afterSeq=0` always sees every event. Page until `hasMore` is false, passing `nextSeq` as the next `afterSeq`.
