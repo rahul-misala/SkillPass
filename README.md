@@ -2,7 +2,22 @@
 
 SkillPass decides who qualifies for a certificate, gets the certificate to the candidate's phone, and lets anyone, person or machine, check that it is genuine, even when parts of the system are failing.
 
-> Status: design draft. This README holds the requirements note, the assumptions made where the brief is unclear, the architecture and the event catalogue. Setup, deployment, API docs and test notes will follow in their own sections and files.
+> Status: in development. This README holds the requirements note, the assumptions made where the brief is unclear, the architecture, the event catalogue, the build order, key decisions, setup, deployment, the API and webhook contract, the test plan, AI usage and known limitations. The progress table below shows what exists in code today.
+
+### Implementation progress
+
+"Build scope" below is the target for this submission. This table is the current state of the code and is updated as each step lands.
+
+| Area | State | What exists now |
+|---|---|---|
+| Monorepo, Docker Compose, one DB + role per service | **Done** | `docker compose up` starts all services healthy |
+| `@skillpass/shared`: JWT, Zod `validate`, outbox, relay, inbox consumer, topology, correlation logging, event catalogue | **Done** | Unit tests plus integration tests against real Postgres and RabbitMQ |
+| Append-only outbox (delete/truncate trigger) | **Done** | Migration `0001_outbox_append_only.sql` in every service |
+| Demo seed data (districts, centres, course, users, partner key, webhook endpoint) | **Done** | Idempotent seeds run at startup |
+| workflow: login, rules, batches, eligibility, approvals, override | **In progress** | Step 1 of the [build order](#4-build-order-and-why) |
+| certificate, notification, verification features | Not started | Health endpoints only |
+| mocks: fault injection API | **Partly done** | `GET/PUT /admin/faults/:provider`; provider stand-ins not yet built |
+| web SPA + SSE | Not started | Vite template only |
 
 ## Build scope for this submission
 
@@ -46,6 +61,16 @@ The full design is described below. For this submission some parts are simplifie
    - [3.3 Messaging: RabbitMQ with transactional outbox and inbox](#33-messaging-rabbitmq-with-transactional-outbox-and-inbox)
    - [3.4 Event catalogue](#34-event-catalogue)
    - [3.5 How the moments that must work are met](#35-how-the-moments-that-must-work-are-met)
+4. [Build order and why](#4-build-order-and-why)
+5. [Key technical decisions](#5-key-technical-decisions)
+6. [Local setup](#6-local-setup)
+7. [Deployment](#7-deployment)
+8. [API](#8-api)
+   - [8.1 OpenAPI specification](#81-openapi-specification)
+   - [8.2 Webhook signature guide](#82-webhook-signature-guide)
+9. [Test plan](#9-test-plan)
+10. [AI usage](#10-ai-usage)
+11. [Known limitations](#11-known-limitations)
 
 ---
 
@@ -130,7 +155,7 @@ These are invariants. Each one has at least one automated test, and each is enfo
 | **NN-05** | A cancelled or replaced certificate showing as genuine anywhere: page, API, QR, cache | Explicit cache invalidation on status events, short cache TTL as a backstop, and status always read from the verification projection, never from the PDF or the QR |
 | **NN-06** | An event lost, or acted on twice, because a service restarted at the wrong moment | Transactional outbox (no loss), inbox dedupe in the same transaction as the side effect (no double action), and manual acks after commit |
 | **NN-07** | A stranger getting someone else's certificate or personal details, including through the API | Verification returns minimal fields only; certificate numbers are random, not sequential; no search by name or phone; per-IP and per-key rate limits; PDFs only through signed, expiring links |
-| **NN-08** | A decision that cannot be traced to who made it, when, and under which rule | Append-only `decisions` / audit tables with no UPDATE or DELETE grants; every decision event carries `actorId`, `onBehalfOf`, `ruleVersion` and `reason` |
+| **NN-08** | A decision that cannot be traced to who made it, when, and under which rule | Append-only `decisions` / audit tables enforced by `BEFORE UPDATE OR DELETE` and `BEFORE TRUNCATE` triggers (each service's role owns its tables, so revoking grants alone would not stop it); every decision event carries `actorId`, `onBehalfOf`, `ruleVersion` and `reason` |
 | **NN-09** | A batch moving forward twice on concurrent approvals | Unique `(batch_id, stage, officer_id)` on approvals, plus a conditional state transition (`UPDATE … WHERE state = X AND version = n`) |
 | **NN-10** | Verification going down because another service is down | Verification has its own database, cache and process, and no synchronous calls to other services on the read path |
 | **NN-11** | An unverifiable webhook | HMAC-SHA256 over `timestamp.body` with a per-partner secret, a timestamp header, and an event ID so the partner can dedupe |
@@ -293,7 +318,7 @@ Solid arrows are synchronous HTTP. Dotted arrows are asynchronous: events throug
 
 - One durable topic exchange, `skillpass.events`, with routing key = event type (for example `certificate.revoked`).
 - One quorum queue per consumer service, bound to the event types it needs (for example `verification.events` ← `certificate.#`). Several instances of a service share its queue as competing consumers.
-- Retry: a failed handler `nack`s, and the message is dead-lettered to `<svc>.retry.{5s,30s,5m}` (TTL queues that dead-letter back to the main queue). After the last retry it moves to `<svc>.parking`, which raises an alert and shows in the stuck-work view.
+- Retry: when a handler fails, the consumer republishes the message to `<svc>.retry.{5s,30s,5m}` with an incremented `x-attempt` header, then acks the original. The retry queues are TTL queues that dead-letter back to the main queue. After the last tier, or straight away for a message that fails schema validation, it moves to `<svc>.parking` with an `x-parked-reason` header, which raises an alert and shows in the stuck-work view.
 - Internal work queues (not domain events), for example `certificate.render`, `notification.send.whatsapp`, `notification.send.sms` and `notification.webhook`, are also fed by the outbox, so a work item is never created without its state change.
 
 **Event envelope**
@@ -405,4 +430,655 @@ Routing key = event type. All events use the envelope above. "Full state" means 
 
 ---
 
-*Coming next: build order and why, key technical decisions, local setup (`SETUP.md`), `DEPLOYMENT.md`, OpenAPI spec and webhook signature guide, test plan, AI usage, known limitations.*
+## 4. Build order and why
+
+Each step ends with its tests green and is committed on its own. The order follows the direction events flow: nothing downstream can be tested for real until the step upstream of it produces genuine events.
+
+| Step | What | Why in this position | State |
+|---|---|---|---|
+| 0 | Monorepo, Compose, one database per service, `@skillpass/shared` (outbox, relay, inbox consumer, topology, JWT, validation, correlation logging, event catalogue) | Every service relies on the same reliability machinery. Building it once, with integration tests against real Postgres and RabbitMQ, means no service builds its own half-correct version. | **Done** |
+| 1 | **workflow:** login, versioned rules, batches and CSV upload, eligibility, submit and resubmit (revisions), district → quality → state decisions, override, `batch.approved` | Every certificate starts from `batch.approved`. This step holds the most non-negotiables (NN-01, 04, 08, 09, 12) and three of the moments (1, 2, 3), so it carries the most risk and goes first. | **In progress** |
+| 2 | **certificate:** issuance per `(batchId, candidateId)`, random numbers, render queue, PDF + QR, `certificate.issued`, `batch.issuance_completed` | Consumes step 1's real events. NN-02, NN-03 and moment 5 live here. | Planned |
+| 3 | **verification:** projection, public page, partner bulk API, Redis cache, rate limits | This is the read path that must always work (NN-05, NN-10). It is built before notification so issued certificates can be checked as soon as they exist. | Planned |
+| 4 | **notification + mocks:** WhatsApp → SMS fallback, receipts, signed partner webhooks, fault injection | Unreliable outbound I/O. It needs real `certificate.*` and `partner.webhook.requested` events, and mocks that fail on demand. | Planned |
+| 5 | Cancel, corrections (replace), delegation, SLA scheduler, stuck-work view | These are lifecycle changes layered on flows that already work end to end (moments 7, 8, 9). | Planned |
+| 6 | **web:** SPA screens per actor and live updates over SSE | The UI goes last so it is built against APIs that are already stable. Until then every flow can be driven with `curl` and tests. | Planned |
+| 7 | Projection rebuild, end-to-end fault drills, docs pass | These prove moments 6 and 11 on the finished system. | Planned |
+
+## 5. Key technical decisions
+
+| Decision | Chosen | Why | Trade-off accepted |
+|---|---|---|---|
+| Language and runtime | TypeScript (strict, `noUncheckedIndexedAccess`) on Node 22, Express 5 | One language across services, SPA and shared types. Event payload types come from the same Zod schemas that validate them. | Not the fastest runtime for PDF rendering; render workers scale out instead. |
+| Repository | npm workspaces monorepo: `packages/shared`, `services/*`, `web` | Shared messaging code and the event catalogue change in one commit with their consumers. | Services are versioned together; independent release trains would need package publishing. |
+| Data access | Drizzle ORM over `pg`, migrations generated by drizzle-kit, plus hand-written SQL for triggers | Typed queries, while plain SQL stays available for `FOR UPDATE SKIP LOCKED`, partial indexes and triggers. | Two sources of migrations (generated and hand-written) must be kept in order. |
+| Invariants | **Database first:** unique keys, partial unique indexes, CHECKs and append-only triggers; application checks on top | A constraint holds under concurrency, retries and bugs. An `if` in code does not. | Some error messages come from Postgres and are mapped to HTTP errors. |
+| Append-only history | `BEFORE UPDATE/DELETE/TRUNCATE` triggers on outbox, decisions, rule versions, revisions and overrides | Each service's role owns its tables, so revoking grants would not stop it. A trigger stops everyone, including migrations by mistake. | Tests cannot truncate these tables; each test file gets a fresh database (see [9](#9-test-plan)). |
+| Broker | RabbitMQ, one topic exchange, quorum queues, TTL retry tiers, parking queue | Work distribution with manual acks fits the load (see 3.3). | No replayable log. The retained outbox fills that role. |
+| Delivery guarantee | Transactional outbox + transactional inbox; ack after commit | At-least-once transport, effectively-once effects, with no distributed transactions. | Outbox and inbox tables grow; see [11](#11-known-limitations). |
+| Concurrent approvals | `SELECT … FOR UPDATE` on the batch row, a decision insert guarded by `UNIQUE (revision_id, actor_id)`, then a version-checked `UPDATE … WHERE stage = $s AND version = $n`; the event is enqueued only when that update changes a row | Under READ COMMITTED, two concurrent approvals that do not lock would each count only their own vote, and the batch would never advance. The row lock serialises the vote count; the version check is a second guard. | Decisions on the same batch queue behind each other. That is fine at this scale. |
+| Rule pinning | Rule version pinned at submission; candidates and eligibility frozen into an immutable revision | Moment 2: a decided batch can never be re-judged by a newer rule. | Resubmission re-evaluates against the current rule (A-01), which may surprise a centre; the revision history shows why. |
+| Upload validation | Whole file parsed and validated in memory, then written in one transaction; 422 with `{row, column, message}` for every error | Moment 1: all or nothing, and one complete report instead of fix-one-error-at-a-time. | Files are capped at 500 rows (A-22) so this stays in memory. |
+| Identity | HS256 JWT signed by workflow and verified locally by every service | Verification of existing sessions survives a workflow outage, with no extra infrastructure. | Any service holding the secret could mint tokens. RS256 + JWKS is the next step. |
+| Actor identity | Actor always taken from the verified token; request bodies never carry actor, role or scope | NN-01: you cannot act as someone else by editing a request. | — |
+| Validation | Zod on every HTTP input, every event (envelope + payload) and the environment config | One schema per boundary. Bad events go straight to parking instead of retrying forever. | — |
+| Tracing | `correlationId` in HTTP and AMQP headers, carried by `AsyncLocalStorage` into every pino log line | One ID follows a batch across services with plain log search. | No timing spans yet; OpenTelemetry is the next step. |
+| Cross-service data | Event-carried state transfer; no synchronous calls between services on any request path | A producer outage cannot block a consumer (NN-10, moment 6). | Payloads are larger. `batch.approved` carries every candidate. |
+| Verification read path | Its own database, Redis cache with explicit invalidation plus a 30 s TTL, and its own server-rendered page | Must keep working when everything else is down, and QR scans must not depend on the SPA. | Up to the TTL of staleness if an invalidation is lost (backstop only). |
+
+## 6. Local setup
+
+### Prerequisites
+
+- Docker Desktop (or Docker Engine) with Compose v2
+- Node.js 22 or newer and npm, only needed to run tests or services outside Docker
+- Free ports: 4001–4005, 5432, 5672, 6379, 8080, 15672
+
+### Start everything
+
+```sh
+cp .env.example .env        # optional: compose has working defaults
+docker compose up -d --build
+docker compose ps           # every service should show "healthy"
+```
+
+On first start Postgres runs `infra/postgres/init/01-databases.sh`, which creates one database and one login role per service. Each service runs its migrations and its idempotent seed on startup.
+
+| Component | URL | Notes |
+|---|---|---|
+| web | http://localhost:8080 | SPA |
+| workflow | http://localhost:4001/health | identity, rules, batches, approvals |
+| certificate | http://localhost:4002/health | |
+| notification | http://localhost:4003/health | |
+| verification | http://localhost:4004/health | public verify page will be at `/verify/:number` |
+| mocks | http://localhost:4005/admin/faults | fault injection |
+| RabbitMQ UI | http://localhost:15672 | user `skillpass` / `skillpass` |
+| Postgres | `localhost:5432` | superuser `postgres` / `postgres`; per-service users in `.env.example` |
+
+### Demo accounts
+
+All demo users have the password in `DEMO_USER_PASSWORD` (default `demo1234`).
+
+| Email | Role | Scope |
+|---|---|---|
+| `centre.pune@skillpass.demo` | CENTRE | Pune Skills Centre |
+| `centre.nashik@skillpass.demo` | CENTRE | Nashik Training Institute |
+| `officer1.pune@skillpass.demo`, `officer2.pune@skillpass.demo` | DISTRICT_OFFICER | Pune |
+| `officer1.nashik@skillpass.demo` | DISTRICT_OFFICER | Nashik |
+| `quality@skillpass.demo` | QUALITY | state-wide |
+| `state@skillpass.demo` | STATE_OFFICE | state-wide |
+
+The demo partner API key is `DEMO_PARTNER_API_KEY`. Its webhooks go to the partner mock and are signed with `DEMO_PARTNER_WEBHOOK_SECRET`.
+
+### Fault injection
+
+```sh
+# WhatsApp offline
+curl -X PUT localhost:4005/admin/faults/whatsapp -H 'content-type: application/json' -d '{"offline":true}'
+# SMS fails 30% of the time with 2 s latency
+curl -X PUT localhost:4005/admin/faults/sms -H 'content-type: application/json' -d '{"failureRate":0.3,"latencyMs":2000}'
+# Back to normal
+curl -X PUT localhost:4005/admin/faults/whatsapp -H 'content-type: application/json' -d '{}'
+```
+
+Providers are `whatsapp`, `sms` and `partner`. Fields are `offline`, `failureRate` (0–1), `latencyMs`, `timeout` and `lateReceiptMs`. The config is held in memory and resets when the mocks container restarts.
+
+### Run the tests
+
+```sh
+npm ci
+npm run build -w @skillpass/shared   # services import the built shared package
+npm test                             # unit tests in every workspace
+
+# Integration tests need Postgres and RabbitMQ from compose
+docker compose up -d postgres rabbitmq
+TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres \
+TEST_AMQP_URL=amqp://skillpass:skillpass@localhost:5672 \
+npm run test:integration
+```
+
+PowerShell: set the variables first with `$env:TEST_DATABASE_URL="postgres://postgres:postgres@localhost:5432/postgres"` and `$env:TEST_AMQP_URL="amqp://skillpass:skillpass@localhost:5672"`.
+
+Integration tests create and drop their own databases (`skillpass_*_test*`) and use randomly named queues with no bindings, so they never touch the running services' data.
+
+### Run one service outside Docker
+
+```sh
+docker compose stop workflow
+cd services/workflow
+PORT=4001 \
+DATABASE_URL=postgres://workflow_user:workflow_pw@localhost:5432/workflow_db \
+RABBITMQ_URL=amqp://skillpass:skillpass@localhost:5672 \
+JWT_SECRET=dev-only-change-me-at-least-32-characters-long \
+DEMO_USER_PASSWORD=demo1234 \
+npm run dev
+```
+
+### Reset
+
+```sh
+docker compose down -v   # removes pg-data, rabbit-data and pdf-data
+```
+
+The database init script runs only on an empty volume. After changing database passwords in `.env` you must reset with `-v`.
+
+## 7. Deployment
+
+Compose is the local and demo target. This section describes how the same containers are deployed for real use. Every service image is stateless except for its own database, the broker and the PDF store.
+
+### Topology
+
+| Component | Production shape |
+|---|---|
+| workflow, certificate, notification | 2+ replicas each behind an internal load balancer. Outbox relays and consumers are safe with many replicas (`SKIP LOCKED`, competing consumers, inbox dedupe). |
+| certificate render workers | Scale by queue depth on `certificate.render`. 60k PDFs in an hour is about 17/s. |
+| verification | 3+ replicas, autoscaled on CPU and p99 latency, with its own read replica if needed. It is the public surface, so it sits behind a CDN/WAF with per-IP limits. |
+| PostgreSQL | One managed instance (or cluster) **per service**, point-in-time recovery enabled. The certificate and workflow databases hold the outbox event log and must be backed up as primary data. |
+| RabbitMQ | 3-node cluster (quorum queues need a majority). Alerts on parking queue depth and unacked message age. |
+| Redis | Managed, with replication. It holds only a cache and rate-limit counters; losing it costs latency, not correctness. |
+| PDF storage | S3-compatible object storage (next step). The local `pdf-data` volume cannot be shared across certificate replicas. |
+
+### Configuration and secrets
+
+- All configuration is environment variables, validated by Zod at startup. A service with bad config exits immediately with a readable error instead of half-starting.
+- Secrets (`JWT_SECRET`, database passwords, partner webhook secrets, the signed-link key) come from the platform's secret store, never from images or the repository. `.env.example` values are for local use only.
+- `JWT_SECRET` must be the same in every service and at least 32 characters. Rotating it logs everyone out; RS256 with JWKS (next step) removes the shared secret.
+
+### Releases
+
+1. Build images in CI from the repository root (each Dockerfile builds `@skillpass/shared` plus one service). Tag with the commit SHA.
+2. **Migrations:** services currently run migrations on startup. With more than one replica, run them as a one-off job before the rollout, and keep each migration additive (new nullable columns or tables first, backfill, then constraints in a later release) so old and new versions run side by side.
+3. **Events:** changes within one `schemaVersion` are additive only. A breaking payload change ships as a new `schemaVersion`; consumers accept both versions before producers switch.
+4. Roll out one service at a time; readiness is `GET /health` (200 only when the database and broker are reachable).
+5. Rollback is redeploying the previous image. Because migrations are additive, the old code still runs against the new schema.
+
+### Operations
+
+- **Monitoring:** parking queue depth per service, unpublished outbox rows and their age, consumer lag, verification p99 and 429 rate, delivery and webhook failure counts. All logs are JSON with `service` and `correlationId`.
+- **Parked messages:** inspected in the RabbitMQ UI (or the stuck-work view) and moved back to `<svc>.events` once the cause is fixed. The inbox makes a replay safe.
+- **Verification data loss:** rebuild the projection from certificate's event feed (moment 11).
+- **workflow outage:** verification, downloads and deliveries keep working. Approved events wait in workflow's outbox and are published on restart (moment 6).
+
+## 8. API
+
+All services return errors as `application/problem+json`: `{ "status": 400, "title": "validation failed", "errors": [{ "path": "body.reason", "message": "…" }] }`. Every response carries `x-correlation-id`; send your own to tie a request to its logs.
+
+Authentication:
+
+- **Staff** (`CENTRE`, `DISTRICT_OFFICER`, `QUALITY`, `STATE_OFFICE`): `Authorization: Bearer <jwt>` from `POST /auth/login`. Role, centre and district come from the token only.
+- **Partners:** `X-Api-Key: <key>` on `/partner/v1/*`.
+- **Candidates:** the signed token from the WhatsApp/SMS link, as the `token` query parameter.
+- **Public:** no authentication on `/verify/*`.
+
+### 8.1 OpenAPI specification
+
+This is the contract the services are built to. Paths are marked with `x-status: built` or `x-status: planned`; the [progress table](#implementation-progress) is the source of truth.
+
+```yaml
+openapi: 3.1.0
+info:
+  title: SkillPass
+  version: 0.1.0
+  description: Workflow (4001), certificate (4002), verification (4004). Each path lists the service that serves it.
+servers:
+  - { url: http://localhost:4001, description: workflow }
+  - { url: http://localhost:4002, description: certificate }
+  - { url: http://localhost:4004, description: verification }
+
+components:
+  securitySchemes:
+    bearerAuth: { type: http, scheme: bearer, bearerFormat: JWT }
+    partnerKey: { type: apiKey, in: header, name: X-Api-Key }
+    signedLink: { type: apiKey, in: query, name: token }
+  schemas:
+    Problem:
+      type: object
+      required: [status, title]
+      properties:
+        status: { type: integer }
+        title: { type: string }
+        errors:
+          type: array
+          items: { type: object, properties: { path: { type: string }, message: { type: string } } }
+    UploadErrors:
+      type: object
+      required: [status, title, errors]
+      properties:
+        status: { const: 422 }
+        title: { const: upload rejected }
+        errors:
+          type: array
+          items:
+            type: object
+            required: [row, column, message]
+            properties:
+              row: { type: integer, description: Spreadsheet row number; the header is row 1 }
+              column: { type: string }
+              message: { type: string }
+    RuleDefinition:
+      type: object
+      required: [minAttendancePct, minTheoryMarks]
+      properties:
+        minAttendancePct: { type: number, minimum: 0, maximum: 100 }
+        minTheoryMarks: { type: number, minimum: 0, maximum: 100 }
+        practical:
+          type: object
+          required: [minMarks]
+          properties: { minMarks: { type: number, minimum: 0, maximum: 100 } }
+    RuleVersion:
+      type: object
+      properties:
+        courseId: { type: string, format: uuid }
+        version: { type: integer }
+        definition: { $ref: '#/components/schemas/RuleDefinition' }
+        authorId: { type: string }
+        reason: { type: string }
+        createdAt: { type: string, format: date-time }
+    Stage:
+      type: string
+      enum: [DRAFT, SUBMITTED, DISTRICT_REVIEW, QUALITY_REVIEW, STATE_REVIEW, APPROVED, RETURNED, REJECTED]
+    Batch:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        centreId: { type: string }
+        districtId: { type: string }
+        courseId: { type: string }
+        stage: { $ref: '#/components/schemas/Stage' }
+        currentRevision: { type: integer }
+        version: { type: integer }
+        stageDueAt: { type: [string, 'null'], format: date-time }
+    Eligibility:
+      type: object
+      properties:
+        candidateId: { type: string }
+        ruleVersion: { type: integer }
+        eligible: { type: boolean }
+        reasons: { type: array, items: { type: string }, examples: [["attendance 68% < 75%"]] }
+        override: { type: [object, 'null'], properties: { actorId: { type: string }, reason: { type: string } } }
+    Decision:
+      type: object
+      required: [decision]
+      properties:
+        decision: { enum: [APPROVE, RETURN, REJECT] }
+        reason: { type: string, minLength: 1, description: Required for RETURN and REJECT }
+    VerifyResult:
+      type: object
+      required: [number, status]
+      properties:
+        number: { type: string }
+        status: { enum: [VALID, CANCELLED, REPLACED, NOT_FOUND] }
+        holderName: { type: string }
+        course: { type: string }
+        centre: { type: string }
+        issuedAt: { type: string, format: date }
+        replacedBy: { type: string, description: Present when status is REPLACED }
+
+  responses:
+    Problem: { description: Error, content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } } }
+
+paths:
+  /health:
+    get:
+      summary: Liveness and dependency check (every service)
+      x-status: built
+      responses:
+        '200': { description: All dependencies up }
+        '503': { description: A dependency is down }
+
+  /auth/login:
+    post:
+      summary: "[workflow] Exchange email and password for a JWT"
+      x-status: planned
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [email, password], properties: { email: { type: string, format: email }, password: { type: string } } }
+      responses:
+        '200': { description: Token, content: { application/json: { schema: { type: object, properties: { token: { type: string }, expiresIn: { type: integer } } } } } }
+        '401': { $ref: '#/components/responses/Problem' }
+
+  /courses/{courseId}/rules:
+    parameters: [{ name: courseId, in: path, required: true, schema: { type: string, format: uuid } }]
+    get:
+      summary: "[workflow] List every rule version of a course"
+      x-status: planned
+      security: [{ bearerAuth: [] }]
+      responses: { '200': { description: Versions, newest first, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/RuleVersion' } } } } } }
+    post:
+      summary: "[workflow] Publish a new rule version (STATE_OFFICE). Old versions are never changed."
+      x-status: planned
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [definition, reason], properties: { definition: { $ref: '#/components/schemas/RuleDefinition' }, reason: { type: string, minLength: 1 } } }
+      responses:
+        '201': { description: New version, content: { application/json: { schema: { $ref: '#/components/schemas/RuleVersion' } } } }
+        '400': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+
+  /courses/{courseId}/rules/{version}:
+    get:
+      summary: "[workflow] One rule version"
+      x-status: planned
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: courseId, in: path, required: true, schema: { type: string } }
+        - { name: version, in: path, required: true, schema: { type: integer } }
+      responses: { '200': { description: Version }, '404': { $ref: '#/components/responses/Problem' } }
+
+  /batches:
+    get:
+      summary: "[workflow] Batches visible to the caller (own centre, own district, or state-wide)"
+      x-status: planned
+      security: [{ bearerAuth: [] }]
+      responses: { '200': { description: Batches, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/Batch' } } } } } }
+    post:
+      summary: "[workflow] Create a DRAFT batch for one course (CENTRE). Centre and district come from the token."
+      x-status: planned
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [courseId], properties: { courseId: { type: string, format: uuid } } } } }
+      responses: { '201': { description: Created }, '403': { $ref: '#/components/responses/Problem' } }
+
+  /batches/{batchId}:
+    get:
+      summary: "[workflow] Batch with current stage, who holds it, revisions and decision history"
+      x-status: planned
+      security: [{ bearerAuth: [] }]
+      parameters: [{ name: batchId, in: path, required: true, schema: { type: string, format: uuid } }]
+      responses: { '200': { description: Batch detail }, '403': { $ref: '#/components/responses/Problem' } }
+
+  /batches/{batchId}/candidates:
+    put:
+      summary: "[workflow] Replace the draft's candidates from a CSV file. All rows or none."
+      description: |
+        Columns: candidate_id, name, dob (YYYY-MM-DD), phone, attendance_pct, theory_marks, practical_marks (optional).
+        At most 500 rows. Allowed only in DRAFT or RETURNED, by the batch's own centre.
+      x-status: planned
+      security: [{ bearerAuth: [] }]
+      parameters: [{ name: batchId, in: path, required: true, schema: { type: string, format: uuid } }]
+      requestBody: { required: true, content: { text/csv: { schema: { type: string } } } }
+      responses:
+        '200': { description: Rows saved, content: { application/json: { schema: { type: object, properties: { rows: { type: integer } } } } } }
+        '403': { $ref: '#/components/responses/Problem' }
+        '409': { description: Batch is not editable in its current stage }
+        '422': { description: Every error by row and column; nothing saved, content: { application/problem+json: { schema: { $ref: '#/components/schemas/UploadErrors' } } } }
+
+  /batches/{batchId}/candidates/{candidateId}:
+    patch:
+      summary: "[workflow] Fix one candidate row in a DRAFT or RETURNED batch"
+      x-status: planned
+      security: [{ bearerAuth: [] }]
+      responses: { '200': { description: Updated }, '400': { $ref: '#/components/responses/Problem' }, '409': { description: Not editable } }
+
+  /batches/{batchId}/eligibility:
+    get:
+      summary: "[workflow] Eligibility per candidate with reasons. Draft: against the current rule. Submitted: against the pinned version."
+      x-status: planned
+      security: [{ bearerAuth: [] }]
+      responses: { '200': { description: Results, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/Eligibility' } } } } } }
+
+  /batches/{batchId}/submit:
+    post:
+      summary: "[workflow] Submit or resubmit (CENTRE). Creates a new revision, pins the current rule version, moves to DISTRICT_REVIEW."
+      x-status: planned
+      security: [{ bearerAuth: [] }]
+      responses: { '200': { description: Submitted }, '403': { $ref: '#/components/responses/Problem' }, '409': { description: Not in DRAFT or RETURNED, or no candidates } }
+
+  /batches/{batchId}/decisions:
+    post:
+      summary: "[workflow] Approve, return or reject at the batch's current stage"
+      description: |
+        DISTRICT_REVIEW: DISTRICT_OFFICER of the batch's district; approve and reject need two distinct officers, one return ends the revision.
+        QUALITY_REVIEW: QUALITY. STATE_REVIEW: STATE_OFFICE (approve is final and emits batch.approved).
+        One decision per person per revision. Returns 403 for the wrong role, district or stage, or a second decision by the same person.
+      x-status: planned
+      security: [{ bearerAuth: [] }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/Decision' } } } }
+      responses:
+        '201': { description: Decision recorded; body shows the batch's resulting stage }
+        '400': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '409': { description: Final approval with no certifiable candidate }
+
+  /batches/{batchId}/overrides:
+    post:
+      summary: "[workflow] Override eligibility for one ineligible candidate (STATE_OFFICE, STATE_REVIEW only)"
+      x-status: planned
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [candidateId, reason], properties: { candidateId: { type: string }, reason: { type: string, minLength: 1 } } } } }
+      responses:
+        '201': { description: Override recorded }
+        '400': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '409': { description: Candidate already eligible or already overridden }
+
+  /queue:
+    get:
+      summary: "[workflow] Batches waiting for the caller, ordered by deadline"
+      x-status: planned
+      security: [{ bearerAuth: [] }]
+      responses: { '200': { description: Queue } }
+
+  /certificates/{certificateId}/download:
+    get:
+      summary: "[certificate] Download the PDF through a signed, expiring link"
+      x-status: planned
+      security: [{ signedLink: [] }]
+      parameters: [{ name: certificateId, in: path, required: true, schema: { type: string } }]
+      responses: { '200': { description: PDF, content: { application/pdf: {} } }, '403': { description: Bad or expired link } }
+
+  /certificates/{certificateId}/cancel:
+    post:
+      summary: "[certificate] Cancel a certificate with a reason (STATE_OFFICE). Final."
+      x-status: planned
+      security: [{ bearerAuth: [] }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [reason], properties: { reason: { type: string, minLength: 1 } } } } } }
+      responses: { '200': { description: Cancelled }, '403': { $ref: '#/components/responses/Problem' }, '409': { description: Not VALID } }
+
+  /internal/events:
+    get:
+      summary: "[certificate] Paged event feed for projection rebuilds (admin operation, never on a request path)"
+      x-status: planned
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: afterSeq, in: query, schema: { type: integer, default: 0 } }
+        - { name: limit, in: query, schema: { type: integer, maximum: 1000, default: 500 } }
+      responses: { '200': { description: "Events in seq order, plus nextSeq" } }
+
+  /verify/{number}:
+    get:
+      summary: "[verification] Public verification page (HTML). The QR code points here."
+      x-status: planned
+      parameters: [{ name: number, in: path, required: true, schema: { type: string } }]
+      responses: { '200': { description: HTML page for any status, including NOT_FOUND } }
+
+  /api/verify/{number}:
+    get:
+      summary: "[verification] Public verification (JSON). Minimal fields only."
+      x-status: planned
+      parameters: [{ name: number, in: path, required: true, schema: { type: string } }]
+      responses:
+        '200': { description: Result, content: { application/json: { schema: { $ref: '#/components/schemas/VerifyResult' } } } }
+        '429': { description: Per-IP limit, headers: { Retry-After: { schema: { type: integer } } } }
+
+  /partner/v1/verify:
+    post:
+      summary: "[verification] Bulk verify up to 1,000 numbers; one result per number, in request order"
+      x-status: planned
+      security: [{ partnerKey: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [numbers], properties: { numbers: { type: array, minItems: 1, maxItems: 1000, items: { type: string } } } }
+      responses:
+        '200': { description: Results, content: { application/json: { schema: { type: object, properties: { results: { type: array, items: { $ref: '#/components/schemas/VerifyResult' } } } } } } }
+        '401': { description: Missing or revoked key }
+        '429': { description: Over the key's limit, headers: { Retry-After: { schema: { type: integer } } } }
+
+  /partner/v1/changes:
+    get:
+      summary: "[verification] Catch-up feed: status changes to certificates this partner has checked"
+      x-status: planned
+      security: [{ partnerKey: [] }]
+      parameters: [{ name: since, in: query, required: true, schema: { type: string, format: date-time } }]
+      responses: { '200': { description: Changes in time order } }
+```
+
+### 8.2 Webhook signature guide
+
+When a certificate your portal has verified is cancelled or replaced, SkillPass sends a `POST` to your registered HTTPS endpoint. Every request is signed so you can prove it came from SkillPass and has not been changed or replayed (NN-11).
+
+**Request**
+
+```http
+POST /your/webhook HTTP/1.1
+Content-Type: application/json
+X-SkillPass-Event-Id: 6f1c2a9e-4b7d-4e1a-9a55-1d2f3c4b5a6e
+X-SkillPass-Timestamp: 1795862400
+X-SkillPass-Signature: v1=5d41402abc4b2a76b9719d911017c592...
+
+{"eventId":"6f1c2a9e-4b7d-4e1a-9a55-1d2f3c4b5a6e","type":"certificate.revoked","occurredAt":"2026-11-28T10:00:00Z","data":{"certificateNumber":"SP-7Q4K-93XD-2M","status":"CANCELLED"}}
+```
+
+| Header | Meaning |
+|---|---|
+| `X-SkillPass-Event-Id` | Unique ID of this notification. The same ID is sent on every retry; use it to dedupe. |
+| `X-SkillPass-Timestamp` | Unix time in seconds when this attempt was signed. |
+| `X-SkillPass-Signature` | `v1=` followed by the lowercase hex HMAC-SHA256. During secret rotation there are two comma-separated values (`v1=…,v1=…`), one per active secret; accept the request if either matches. |
+
+`type` is `certificate.revoked` (status `CANCELLED`) or `certificate.replaced` (status `REPLACED`, with `data.replacedByNumber`).
+
+**How to verify**
+
+1. Read the **raw request body** as bytes, before any JSON parsing or re-serialising.
+2. Build the signed string: `<X-SkillPass-Timestamp>.<raw body>`.
+3. Compute `HMAC-SHA256(secret, signedString)` and hex-encode it.
+4. Compare with each `v1=` value using a **constant-time** comparison.
+5. Reject if the timestamp is more than **5 minutes** from your clock (stops replays).
+6. Skip if you have already processed this `X-SkillPass-Event-Id`, but still return `2xx`.
+
+```js
+import { createHmac, timingSafeEqual } from "node:crypto";
+
+export function verifySkillPassWebhook(rawBody, headers, secret, toleranceSec = 300) {
+  const ts = headers["x-skillpass-timestamp"];
+  const sigHeader = headers["x-skillpass-signature"] ?? "";
+  if (!ts || Math.abs(Date.now() / 1000 - Number(ts)) > toleranceSec) return false;
+  const expected = createHmac("sha256", secret).update(`${ts}.`).update(rawBody).digest();
+  return sigHeader.split(",").some((part) => {
+    const [scheme, hex] = part.trim().split("=");
+    if (scheme !== "v1" || !hex) return false;
+    const got = Buffer.from(hex, "hex");
+    return got.length === expected.length && timingSafeEqual(got, expected);
+  });
+}
+// Express: app.post("/webhook", express.raw({ type: "application/json" }), (req, res) => { ... req.body is a Buffer ... })
+```
+
+**Delivery rules**
+
+- Any `2xx` within 10 seconds counts as delivered. Anything else, a timeout or a connection error, is retried.
+- Retries use exponential backoff with jitter for up to **72 hours** (A-17). After that the webhook is dead-lettered and shown to the state office.
+- Order is not guaranteed across certificates. For one certificate, trust the latest `occurredAt` or re-check with `/partner/v1/verify`.
+- If you were offline for longer than the retry window, catch up with `GET /partner/v1/changes?since=<timestamp>`.
+- Secrets are issued, rotated and revoked by the state office (FR-26). After a rotation both secrets sign requests until the old one is retired.
+
+## 9. Test plan
+
+Every non-negotiable and every moment has at least one automated test, written before the code it covers.
+
+### Layers
+
+| Layer | What it covers | Tooling | Isolation |
+|---|---|---|---|
+| Unit | Pure logic: eligibility evaluation and reason strings, CSV row validation, routing rules (quality threshold, two-officer count), event schemas, JWT checks | Vitest | No I/O |
+| Service integration | One service's HTTP API against a real Postgres: constraints, transactions, concurrency, outbox rows written | Vitest + supertest on `buildApp`, real Postgres | **Fresh, uniquely named database per test file**, migrated from scratch. Outbox and decision tables are append-only by trigger, so tests never truncate or delete. |
+| Messaging integration | Outbox relay, inbox consumer, retries, parking, crash and redelivery | Vitest, real Postgres + RabbitMQ | Fresh database, randomly named queues with no bindings |
+| End to end | Moments across services, with faults switched on in the mocks | Compose stack + test driver over HTTP | `docker compose down -v` between runs |
+
+Concurrency tests fire requests with `Promise.all` against a real database. A mocked database cannot show the race in moment 3.
+
+### Coverage map
+
+| Requirement | Test | Layer | State |
+|---|---|---|---|
+| JWT: missing, wrong secret, expired, `alg=none`, unknown role → 401; wrong role → 403 | `shared/test/auth.test.ts` | Unit | **Exists** |
+| Event catalogue complete; bad envelopes and payloads rejected | `shared/test/events.test.ts` | Unit | **Exists** |
+| Correlation ID on every log line; `validate()` → 400 | `shared/test/http.test.ts` | Unit | **Exists** |
+| NN-06: duplicate delivery applied once; two relays never double-claim; crash before commit → redelivered and handled once | `shared/test/integration/messaging.test.ts` | Messaging | **Exists** |
+| Moment 1 / FR-05: CSV with bad rows → 422 with every row and column error; zero rows saved; existing draft rows unchanged | workflow `upload` | Service | Planned (step 1) |
+| Moment 2 / FR-02, FR-03, A-01: rule change creates a new version; old version unchanged; a decided batch keeps its version; a new batch uses the new one; every decision stores `ruleVersion` | workflow `rules` | Service | Planned (step 1) |
+| Moment 3 / NN-09: two officers approve concurrently → stage moves once, exactly one outbox row, version +1; same officer twice concurrently → one 201, one 403 | workflow `decisions.concurrency` | Service | Planned (step 1) |
+| NN-01, A-07: same officer twice, other district, centre user, wrong stage, one person at two stages → 403; actor taken from the token, not the body | workflow `decisions.authz` | Service | Planned (step 1) |
+| NN-04 / FR-15: ineligible candidate certified only with a state override and reason; missing reason → 400; non-state → 403 | workflow `overrides` | Service | Planned (step 1) |
+| NN-08: UPDATE or DELETE on decisions, rule versions, revisions, overrides, outbox → error | workflow `append-only` | Service | Planned (step 1) |
+| NN-12: no rule constants in code; eligibility reads only the rule row | workflow `rules` + review | Service | Planned (step 1) |
+| FR-08: returned batch fixed and resubmitted → revision 2, both kept | workflow `submit` | Service | Planned (step 1) |
+| FR-12: return or reject without reason → 400 (and DB CHECK) | workflow `decisions` | Service | Planned (step 1) |
+| NN-02, NN-03: two valid certificates for one candidate and course impossible; duplicate numbers impossible | certificate `constraints` | Service | Planned (step 2) |
+| Moment 5: render worker killed mid-batch → every certificate issued once, `batch.issuance_completed` once | certificate `render.crash` | Messaging | Planned (step 2) |
+| NN-05, Moment 7: cancelled certificate shows CANCELLED on page, API and cache within seconds | verification `projection` | Service + E2E | Planned (step 3) |
+| NN-07: minimal fields only; no search by name or phone; per-IP and per-key limits → 429 + `Retry-After` | verification `public`, `partner` | Service | Planned (step 3) |
+| Moment 10: 1,000 numbers in one request; abusive key limited while public lookups stay fast | verification `partner.load` | Service | Planned (step 3) |
+| NN-10, Moment 6: workflow and certificate stopped → verification still answers | E2E `outage` | E2E | Planned (step 3) |
+| Moment 4, A-12: WhatsApp offline → SMS fallback; late receipt after fallback recorded; never two sends on one channel | notification `delivery` | Messaging + mocks | Planned (step 4) |
+| NN-11: webhook signature verifies with the guide's code; tampered body or old timestamp fails; retried until partner returns | notification `webhook` | Service + mocks | Planned (step 4) |
+| Moment 8: correction → new VALID certificate, old REPLACED → new, both events | certificate `correction` | Messaging | Planned (step 5) |
+| Moment 9, NN-01: delegation reroutes; ended delegation → 403; SLA reassign at 75%, escalate at 100% | workflow `delegation`, `sla` | Service | Planned (step 5) |
+| Moment 11 / FR-29: projection wiped and rebuilt → identical answers for every number | verification `rebuild` | E2E | Planned (step 7) |
+
+### Running
+
+See [Run the tests](#run-the-tests). `npm test` runs unit tests and needs nothing else. `npm run test:integration` needs Postgres and RabbitMQ from compose.
+
+## 10. AI usage
+
+This project is built with **Claude Code** (Anthropic) as a pair-programming assistant.
+
+**What it is used for**
+
+- Turning the brief into the requirements note, assumptions and event catalogue, which the author then reviews and edits.
+- Planning each build step before code is written, including tests and data model.
+- Writing tests first, then the code that makes them pass, in small diffs.
+- Scaffolding repetitive code (service skeletons, Dockerfiles, migrations) and documentation such as this README.
+
+**How it is kept in check**
+
+- `CLAUDE.md` in the repository holds the project rules the assistant must follow: each service owns its database, state change plus outbox row in one transaction, idempotent handlers, actor from the JWT only, Zod on every input, database constraints first, tests first, and never truncating the outbox in tests.
+- Every change is reviewed by the author before it is committed. Concurrency and invariant code is accepted only with a test that fails without it.
+- No secrets, personal data or production data are given to the assistant. Demo data is fictional.
+
+The author is responsible for every design decision and every line merged.
+
+## 11. Known limitations
+
+**By design for this submission** (see "Designed, not built yet"):
+
+- PDFs are on a local Docker volume, so the certificate service cannot run more than one replica until object storage (S3/MinIO) replaces it.
+- HS256 with one shared secret: any service holding `JWT_SECRET` could mint tokens. RS256 + JWKS is the next step.
+- Candidates are authenticated by the signed link alone. Anyone who gets hold of the link can download the PDF or request a correction until it expires. An SMS one-time code is the next step.
+- Tracing is a correlation ID in logs, with no timing spans.
+
+**Current behaviour to be aware of**
+
+- Uploads accept **CSV only** for now; XLSX (FR-04) follows. Files are capped at 500 rows.
+- The upload template includes a `dob` column, because `batch.approved` carries date of birth for the certificate.
+- A split district vote (one approve, one reject) leaves the batch in district review until a third officer decides. Districts with only two officers need the state office to step in.
+- A batch with no eligible or overridden candidate cannot be given final approval (409). It must be returned or rejected.
+- Resubmitting a returned batch re-evaluates it against the current rule version (A-01), so a candidate eligible in revision 1 can become ineligible in revision 2.
+- A candidate may receive the same certificate on both WhatsApp and SMS if a late WhatsApp receipt arrives after the SMS fallback (A-12).
+- The verification cache can serve a stale status for up to 30 seconds if an invalidation is lost; normal propagation is seconds (A-19).
+- Outbox and inbox tables grow without limit. The outbox is kept on purpose as the event log; inbox rows older than the longest retry window could be pruned, but no pruning job exists yet.
+- Migrations run at service startup. With several replicas they should run as a separate job (see [7](#7-deployment)).
+- Fault-injection settings in the mocks are held in memory and reset on restart.
+- Messages and certificates are English only (A-25).
+- Delegation, SLA reassignment, corrections and the stuck-work view arrive in step 5; until then those requirements (FR-13, FR-14, FR-16, FR-19) are not met.
