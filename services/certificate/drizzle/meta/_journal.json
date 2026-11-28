@@ -15,6 +15,20 @@
       "when": 1795844747661,
       "tag": "0001_outbox_append_only",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1795848468942,
+      "tag": "0002_certificates",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1795848473937,
+      "tag": "0003_certificate_guards",
+      "breakpoints": true
     }
   ]
 }
