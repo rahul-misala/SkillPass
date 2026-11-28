@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { queues, startConsumer, type Broker, type Consumer, type Envelope } from "@skillpass/shared";
 import { buildHandlers } from "../../src/handlers.js";
-import { batchApproved, connect, count, deleteQueues, enabled, freshDb, log, rows, testTopologies, waitFor } from "./helpers.js";
+import { fileStore } from "../../src/render/storage.js";
+import { batchApproved, connect, count, deleteQueues, enabled, freshDb, log, rows, tempPdfDir, testTopologies, waitFor } from "./helpers.js";
 
 const NUMBER = /^SP-[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{2}$/;
 
@@ -11,6 +12,7 @@ describe.skipIf(!enabled)("batch.approved -> PENDING certificates", () => {
   let db: Awaited<ReturnType<typeof freshDb>>;
   let broker: Broker;
   let consumer: Consumer;
+  let pdf: Awaited<ReturnType<typeof tempPdfDir>>;
   const { events, render } = testTopologies();
   const settled: string[] = [];
 
@@ -24,12 +26,13 @@ describe.skipIf(!enabled)("batch.approved -> PENDING certificates", () => {
 
   beforeAll(async () => {
     db = await freshDb("issuance");
+    pdf = await tempPdfDir();
     broker = await connect(events);
     consumer = startConsumer({
       db: db.db,
       broker,
       topology: events,
-      handlers: buildHandlers({ renderQueue: render.mainQueue! }),
+      handlers: buildHandlers({ renderQueue: render.mainQueue!, store: fileStore(pdf.dir), verifyBaseUrl: "http://verify.test" }),
       log,
       onSettled: ({ outcome }) => settled.push(outcome),
     });
@@ -40,6 +43,7 @@ describe.skipIf(!enabled)("batch.approved -> PENDING certificates", () => {
     await broker?.close();
     await deleteQueues(events);
     await db?.drop();
+    await pdf?.cleanup();
   });
 
   it("75 candidates delivered twice (same eventId) and re-emitted (new eventId) -> exactly 75 certificates", async () => {
